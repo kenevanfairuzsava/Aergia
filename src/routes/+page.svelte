@@ -1,5 +1,7 @@
 <script lang="ts">
   import { invoke } from "@tauri-apps/api/core";
+  import type { SiteSummary } from "$lib/bindings/SiteSummary";
+  import type { AddSiteInput } from "$lib/bindings/AddSiteInput";
 
   let name = $state("");
   let greetMsg = $state("");
@@ -9,6 +11,33 @@
     // Learn more about Tauri commands at https://tauri.app/develop/calling-rust/
     greetMsg = await invoke("greet", { name });
   }
+
+  // Proves the IPC contract (contracts/ipc/v1.md) end to end: calls the
+  // mock-backed `list_sites`/`add_site` commands and renders their JSON.
+  let sites = $state<SiteSummary[]>([]);
+  let newSiteName = $state("");
+  let newSiteUrl = $state("");
+  let addSiteError = $state("");
+
+  async function loadSites() {
+    sites = await invoke<SiteSummary[]>("list_sites");
+  }
+
+  async function addSite(event: Event) {
+    event.preventDefault();
+    addSiteError = "";
+    const input: AddSiteInput = { name: newSiteName, base_url: newSiteUrl };
+    try {
+      await invoke<SiteSummary>("add_site", { input });
+      newSiteName = "";
+      newSiteUrl = "";
+      await loadSites();
+    } catch (err) {
+      addSiteError = String(err);
+    }
+  }
+
+  loadSites();
 </script>
 
 <main class="container">
@@ -32,6 +61,24 @@
     <button type="submit">Greet</button>
   </form>
   <p>{greetMsg}</p>
+
+  <hr />
+
+  <h2>Sites (IPC contract demo)</h2>
+  <ul id="site-list">
+    {#each sites as site (site.id)}
+      <li>#{site.id} {site.name} — {site.base_url}</li>
+    {/each}
+  </ul>
+
+  <form class="row" onsubmit={addSite}>
+    <input placeholder="Site name" bind:value={newSiteName} />
+    <input placeholder="https://..." bind:value={newSiteUrl} />
+    <button type="submit">Add site</button>
+  </form>
+  {#if addSiteError}
+    <p class="error">{addSiteError}</p>
+  {/if}
 </main>
 
 <style>

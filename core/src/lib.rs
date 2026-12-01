@@ -2,6 +2,7 @@
 //! lives here, with no dependency on Tauri or the frontend shell.
 
 pub mod db;
+pub mod ipc;
 
 pub fn version() -> &'static str {
     env!("CARGO_PKG_VERSION")
