@@ -69,6 +69,15 @@ pub struct RunView {
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[ts(export, export_to = "../../src/lib/bindings/")]
+pub struct SelectorView {
+    pub site_id: i32,
+    pub kind: String,
+    pub selector_value: String,
+    pub confirmed_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "../../src/lib/bindings/")]
 pub struct AccountSummary {
     pub id: i32,
     pub site_id: i32,

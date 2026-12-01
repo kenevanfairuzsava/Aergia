@@ -2,7 +2,7 @@ mod commands;
 
 use std::sync::Mutex;
 
-use commands::{AppDb, MockStore};
+use commands::{AppDb, MockStore, PickerSession};
 
 // Learn more about Tauri commands at https://tauri.app/develop/calling-rust/
 #[tauri::command]
@@ -31,12 +31,18 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .manage(AppDb(Mutex::new(db_connection)))
         .manage(MockStore::seeded())
+        .manage(PickerSession::default())
         .invoke_handler(tauri::generate_handler![
             greet,
             commands::list_sites,
             commands::add_site,
             commands::create_account,
             commands::list_accounts,
+            commands::open_selector_picker,
+            commands::pick_selector,
+            commands::close_selector_picker,
+            commands::save_selector,
+            commands::list_selectors,
             commands::list_allowlist,
             commands::set_allowlist_entry,
             commands::list_schedules,
