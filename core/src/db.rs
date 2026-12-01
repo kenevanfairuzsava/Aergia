@@ -64,8 +64,14 @@ pub fn default_db_path() -> Result<PathBuf, DbError> {
 
 /// Opens the database at `path` (or `:memory:`) and applies every pending
 /// migration, bringing it to the latest schema version.
+///
+/// Enables `PRAGMA foreign_keys`: SQLite does not enforce `REFERENCES`
+/// constraints (including `ON DELETE CASCADE`) unless this is turned on for
+/// every connection, and the schema relies on cascading deletes (e.g.
+/// deleting a site must also delete its accounts and their credentials).
 pub fn open_and_migrate(path: &str) -> Result<Connection, DbError> {
     let mut conn = Connection::open(path)?;
+    conn.execute_batch("PRAGMA foreign_keys = ON;")?;
     migrations().to_latest(&mut conn)?;
     Ok(conn)
 }

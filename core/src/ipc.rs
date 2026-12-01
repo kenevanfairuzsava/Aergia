@@ -67,6 +67,38 @@ pub struct RunView {
     pub verified: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "../../src/lib/bindings/")]
+pub struct AccountSummary {
+    pub id: i32,
+    pub site_id: i32,
+    pub label: String,
+    pub username: String,
+}
+
+/// Never logged or printed with its real `secret`: this type's `Debug` impl
+/// is hand-written below to redact it, since a derived `Debug` would print
+/// the plaintext credential verbatim.
+#[derive(Clone, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "../../src/lib/bindings/")]
+pub struct CreateAccountInput {
+    pub site_id: i32,
+    pub label: String,
+    pub username: String,
+    pub secret: String,
+}
+
+impl std::fmt::Debug for CreateAccountInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CreateAccountInput")
+            .field("site_id", &self.site_id)
+            .field("label", &self.label)
+            .field("username", &self.username)
+            .field("secret", &"[REDACTED]")
+            .finish()
+    }
+}
+
 /// Rejects anything that isn't a plausible `http(s)://` URL. This is not a
 /// full validator, only enough to reject obviously-wrong input before it
 /// reaches the browser automation layer.
@@ -110,6 +142,22 @@ pub fn validate_account_id(account_id: i32) -> Result<(), String> {
 
 pub fn validate_set_allowlist_entry(input: &SetAllowlistEntryInput) -> Result<(), String> {
     validate_site_id(input.site_id)
+}
+
+/// Never logs `input` itself (it carries a plaintext secret): checks each
+/// field individually instead of `{:?}`-formatting the whole struct.
+pub fn validate_create_account(input: &CreateAccountInput) -> Result<(), String> {
+    validate_site_id(input.site_id)?;
+    if input.label.trim().is_empty() {
+        return Err("label must not be empty".into());
+    }
+    if input.username.trim().is_empty() {
+        return Err("username must not be empty".into());
+    }
+    if input.secret.is_empty() {
+        return Err("secret must not be empty".into());
+    }
+    Ok(())
 }
 
 pub fn validate_create_schedule(input: &CreateScheduleInput) -> Result<(), String> {
@@ -186,5 +234,40 @@ mod tests {
             days_of_week: "daily".into(),
         };
         assert!(validate_create_schedule(&input).is_ok());
+    }
+
+    #[test]
+    fn create_account_rejects_empty_secret() {
+        let input = CreateAccountInput {
+            site_id: 1,
+            label: "Main".into(),
+            username: "alice".into(),
+            secret: "".into(),
+        };
+        assert!(validate_create_account(&input).is_err());
+    }
+
+    #[test]
+    fn create_account_accepts_valid_input() {
+        let input = CreateAccountInput {
+            site_id: 1,
+            label: "Main".into(),
+            username: "alice".into(),
+            secret: "hunter2".into(),
+        };
+        assert!(validate_create_account(&input).is_ok());
+    }
+
+    #[test]
+    fn create_account_input_debug_never_shows_the_plaintext_secret() {
+        let input = CreateAccountInput {
+            site_id: 1,
+            label: "Main".into(),
+            username: "alice".into(),
+            secret: "super-secret-password".into(),
+        };
+        let debug_output = format!("{input:?}");
+        assert!(!debug_output.contains("super-secret-password"));
+        assert!(debug_output.contains("REDACTED"));
     }
 }

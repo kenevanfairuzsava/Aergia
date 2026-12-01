@@ -8,9 +8,10 @@
 use std::sync::Mutex;
 
 use aergia_core::ipc::{
-    validate_add_site, validate_create_schedule, validate_set_allowlist_entry,
-    AddSiteInput, AllowlistEntryView, CreateScheduleInput, RunView, ScheduleView,
-    SetAllowlistEntryInput, SiteSummary,
+    validate_add_site, validate_create_account, validate_create_schedule,
+    validate_set_allowlist_entry, AccountSummary, AddSiteInput, AllowlistEntryView,
+    CreateAccountInput, CreateScheduleInput, RunView, ScheduleView, SetAllowlistEntryInput,
+    SiteSummary,
 };
 
 /// The app's real SQLite connection (migrated at startup), managed as Tauri
@@ -58,6 +59,24 @@ pub fn add_site(input: AddSiteInput, db: tauri::State<AppDb>) -> Result<SiteSumm
     validate_add_site(&input)?;
     let conn = db.0.lock().unwrap();
     aergia_core::sites::insert_site(&conn, &input.name, &input.base_url).map_err(|e| e.to_string())
+}
+
+/// Never logs `input`: it carries a plaintext secret, so both the argument
+/// and the state are skipped from the instrumented span entirely.
+#[tauri::command]
+#[tracing::instrument(skip(db, input))]
+pub fn create_account(input: CreateAccountInput, db: tauri::State<AppDb>) -> Result<AccountSummary, String> {
+    validate_create_account(&input)?;
+    let conn = db.0.lock().unwrap();
+    aergia_core::accounts::create_account(&conn, input.site_id, &input.label, &input.username, &input.secret)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+#[tracing::instrument(skip(db))]
+pub fn list_accounts(site_id: i32, db: tauri::State<AppDb>) -> Result<Vec<AccountSummary>, String> {
+    let conn = db.0.lock().unwrap();
+    aergia_core::accounts::list_accounts(&conn, site_id).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
