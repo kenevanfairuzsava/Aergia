@@ -52,6 +52,14 @@ pub fn insert_site(conn: &Connection, name: &str, base_url: &str) -> Result<Site
     })
 }
 
+/// Deletes a site. With `PRAGMA foreign_keys = ON` (see `db::open_and_migrate`),
+/// this cascades to the site's accounts (and their encrypted credentials),
+/// selectors, allowlist entry, and schedules/runs, per the T02 schema.
+pub fn delete_site(conn: &Connection, site_id: i32) -> Result<(), SitesError> {
+    conn.execute("DELETE FROM sites WHERE id = ?1", params![site_id])?;
+    Ok(())
+}
+
 /// Lists every registered site, oldest first.
 pub fn list_sites(conn: &Connection) -> Result<Vec<SiteSummary>, SitesError> {
     let mut stmt = conn.prepare("SELECT id, name, base_url FROM sites ORDER BY id")?;

@@ -4,14 +4,22 @@
   import type { AddSiteInput } from "$lib/bindings/AddSiteInput";
   import type { AllowlistEntryView } from "$lib/bindings/AllowlistEntryView";
   import type { SetAllowlistEntryInput } from "$lib/bindings/SetAllowlistEntryInput";
+  import type { AccountSummary } from "$lib/bindings/AccountSummary";
+  import type { CreateAccountInput } from "$lib/bindings/CreateAccountInput";
 
   // Proves the IPC contract (contracts/ipc/v1.md) end to end: calls the
   // mock-backed `list_sites`/`add_site` commands and renders their JSON.
   let sites = $state<SiteSummary[]>([]);
   let allowlist = $state<AllowlistEntryView[]>([]);
+  // Keyed by site_id. Accounts never carry the secret -- only id/label/username.
+  let accountsBySite = $state<Record<number, AccountSummary[]>>({});
   let newSiteName = $state("");
   let newSiteUrl = $state("");
   let addSiteError = $state("");
+  let newAccountLabel = $state<Record<number, string>>({});
+  let newAccountUsername = $state<Record<number, string>>({});
+  let newAccountSecret = $state<Record<number, string>>({});
+  let addAccountError = $state<Record<number, string>>({});
 
   async function loadSites() {
     sites = await invoke<SiteSummary[]>("list_sites");
@@ -19,6 +27,10 @@
 
   async function loadAllowlist() {
     allowlist = await invoke<AllowlistEntryView[]>("list_allowlist");
+  }
+
+  async function loadAccounts(siteId: number) {
+    accountsBySite[siteId] = await invoke<AccountSummary[]>("list_accounts", { siteId });
   }
 
   function isAllowed(siteId: number): boolean {
@@ -36,16 +48,39 @@
     addSiteError = "";
     const input: AddSiteInput = { name: newSiteName, base_url: newSiteUrl };
     try {
-      await invoke<SiteSummary>("add_site", { input });
+      const site = await invoke<SiteSummary>("add_site", { input });
       newSiteName = "";
       newSiteUrl = "";
       await loadSites();
+      await loadAccounts(site.id);
     } catch (err) {
       addSiteError = String(err);
     }
   }
 
-  loadSites();
+  async function addAccount(siteId: number, event: Event) {
+    event.preventDefault();
+    addAccountError[siteId] = "";
+    const input: CreateAccountInput = {
+      site_id: siteId,
+      label: newAccountLabel[siteId] ?? "",
+      username: newAccountUsername[siteId] ?? "",
+      secret: newAccountSecret[siteId] ?? "",
+    };
+    try {
+      await invoke<AccountSummary>("create_account", { input });
+      newAccountLabel[siteId] = "";
+      newAccountUsername[siteId] = "";
+      newAccountSecret[siteId] = "";
+      await loadAccounts(siteId);
+    } catch (err) {
+      addAccountError[siteId] = String(err);
+    }
+  }
+
+  loadSites().then(() => {
+    for (const site of sites) loadAccounts(site.id);
+  });
   loadAllowlist();
 </script>
 
@@ -54,15 +89,38 @@
 <ul class="site-list">
   {#each sites as site (site.id)}
     <li>
-      <span>#{site.id} {site.name} — {site.base_url}</span>
-      <label class="allow-toggle">
-        <input
-          type="checkbox"
-          checked={isAllowed(site.id)}
-          onchange={(e) => toggleAllowed(site.id, e.currentTarget.checked)}
-        />
-        Allowed to automate
-      </label>
+      <div class="site-header">
+        <span>#{site.id} {site.name} — {site.base_url}</span>
+        <label class="allow-toggle">
+          <input
+            type="checkbox"
+            checked={isAllowed(site.id)}
+            onchange={(e) => toggleAllowed(site.id, e.currentTarget.checked)}
+          />
+          Allowed to automate
+        </label>
+      </div>
+
+      <div class="accounts">
+        <ul class="account-list">
+          {#each accountsBySite[site.id] ?? [] as account (account.id)}
+            <li>{account.label}: {account.username}</li>
+          {/each}
+        </ul>
+        <form class="add-account" onsubmit={(e) => addAccount(site.id, e)}>
+          <input placeholder="Label" bind:value={newAccountLabel[site.id]} />
+          <input placeholder="Username" bind:value={newAccountUsername[site.id]} />
+          <input
+            type="password"
+            placeholder="Password"
+            bind:value={newAccountSecret[site.id]}
+          />
+          <button type="submit">Add account</button>
+        </form>
+        {#if addAccountError[site.id]}
+          <p class="error">{addAccountError[site.id]}</p>
+        {/if}
+      </div>
     </li>
   {/each}
 </ul>
@@ -87,14 +145,17 @@
   }
 
   .site-list li {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: var(--space-3);
     padding: var(--space-2) var(--space-3);
     background-color: var(--color-surface);
     border: 1px solid var(--color-border);
     border-radius: var(--radius-sm);
+  }
+
+  .site-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-3);
   }
 
   .allow-toggle {
@@ -106,7 +167,22 @@
     white-space: nowrap;
   }
 
-  .add-site {
+  .accounts {
+    margin-top: var(--space-2);
+    padding-top: var(--space-2);
+    border-top: 1px solid var(--color-border);
+  }
+
+  .account-list {
+    list-style: none;
+    margin: 0 0 var(--space-2);
+    padding: 0;
+    font-size: 0.9em;
+    color: var(--color-text-muted);
+  }
+
+  .add-site,
+  .add-account {
     display: flex;
     gap: var(--space-2);
   }

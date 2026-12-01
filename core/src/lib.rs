@@ -1,6 +1,7 @@
 //! Aergia core: all business logic (automation, scheduling, storage, security)
 //! lives here, with no dependency on Tauri or the frontend shell.
 
+pub mod accounts;
 pub mod allowlist;
 pub mod automation;
 pub mod credential;

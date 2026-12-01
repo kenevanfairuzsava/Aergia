@@ -35,6 +35,8 @@ pub fn run() {
             greet,
             commands::list_sites,
             commands::add_site,
+            commands::create_account,
+            commands::list_accounts,
             commands::list_allowlist,
             commands::set_allowlist_entry,
             commands::list_schedules,
