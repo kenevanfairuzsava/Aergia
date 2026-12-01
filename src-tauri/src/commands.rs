@@ -1,8 +1,9 @@
 //! Tauri command stubs for the IPC contract in `contracts/ipc/v1.md`.
 //!
 //! Every command validates its input via `aergia_core::ipc` before touching
-//! the mock store. The store is in-memory only; real DB-backed versions land
-//! with the tasks that wire up persistence (T08+).
+//! its store. Sites are persisted in the real SQLite database (T02/T08);
+//! allowlist/schedules/runs are still an in-memory mock, pending the tasks
+//! that wire up their persistence.
 
 use std::sync::Mutex;
 
@@ -12,9 +13,12 @@ use aergia_core::ipc::{
     SetAllowlistEntryInput, SiteSummary,
 };
 
+/// The app's real SQLite connection (migrated at startup), managed as Tauri
+/// state. Guarded by a `Mutex` since `rusqlite::Connection` is `!Sync`.
+pub struct AppDb(pub Mutex<rusqlite::Connection>);
+
 #[derive(Default)]
 pub struct MockStore {
-    pub sites: Mutex<Vec<SiteSummary>>,
     pub allowlist: Mutex<Vec<AllowlistEntryView>>,
     pub schedules: Mutex<Vec<ScheduleView>>,
     pub runs: Mutex<Vec<RunView>>,
@@ -23,11 +27,6 @@ pub struct MockStore {
 impl MockStore {
     pub fn seeded() -> Self {
         Self {
-            sites: Mutex::new(vec![SiteSummary {
-                id: 1,
-                name: "Contoh Portal Absensi".into(),
-                base_url: "https://attendance.example.com".into(),
-            }]),
             allowlist: Mutex::new(vec![AllowlistEntryView {
                 site_id: 1,
                 enabled: true,
@@ -52,27 +51,18 @@ impl MockStore {
 }
 
 #[tauri::command]
-#[tracing::instrument(skip(store))]
-pub fn list_sites(store: tauri::State<MockStore>) -> Vec<SiteSummary> {
-    store.sites.lock().unwrap().clone()
+#[tracing::instrument(skip(db))]
+pub fn list_sites(db: tauri::State<AppDb>) -> Result<Vec<SiteSummary>, String> {
+    let conn = db.0.lock().unwrap();
+    aergia_core::sites::list_sites(&conn).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-#[tracing::instrument(skip(store))]
-pub fn add_site(
-    input: AddSiteInput,
-    store: tauri::State<MockStore>,
-) -> Result<SiteSummary, String> {
+#[tracing::instrument(skip(db))]
+pub fn add_site(input: AddSiteInput, db: tauri::State<AppDb>) -> Result<SiteSummary, String> {
     validate_add_site(&input)?;
-    let mut sites = store.sites.lock().unwrap();
-    let next_id = sites.iter().map(|s| s.id).max().unwrap_or(0) + 1;
-    let site = SiteSummary {
-        id: next_id,
-        name: input.name,
-        base_url: input.base_url,
-    };
-    sites.push(site.clone());
-    Ok(site)
+    let conn = db.0.lock().unwrap();
+    aergia_core::sites::insert_site(&conn, &input.name, &input.base_url).map_err(|e| e.to_string())
 }
 
 #[tauri::command]

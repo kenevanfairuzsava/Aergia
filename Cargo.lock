@@ -13,6 +13,7 @@ name = "aergia"
 version = "0.1.0"
 dependencies = [
  "aergia-core",
+ "rusqlite",
  "serde",
  "serde_json",
  "tauri",
