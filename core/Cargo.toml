@@ -8,3 +8,8 @@ edition = "2024"
 name = "aergia_core"
 
 [dependencies]
+rusqlite = { version = "0.37", features = ["bundled"] }
+rusqlite_migration = "2"
+
+[dev-dependencies]
+tempfile = "3"
