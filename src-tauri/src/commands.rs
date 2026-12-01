@@ -52,11 +52,13 @@ impl MockStore {
 }
 
 #[tauri::command]
+#[tracing::instrument(skip(store))]
 pub fn list_sites(store: tauri::State<MockStore>) -> Vec<SiteSummary> {
     store.sites.lock().unwrap().clone()
 }
 
 #[tauri::command]
+#[tracing::instrument(skip(store))]
 pub fn add_site(
     input: AddSiteInput,
     store: tauri::State<MockStore>,
@@ -74,11 +76,13 @@ pub fn add_site(
 }
 
 #[tauri::command]
+#[tracing::instrument(skip(store))]
 pub fn list_allowlist(store: tauri::State<MockStore>) -> Vec<AllowlistEntryView> {
     store.allowlist.lock().unwrap().clone()
 }
 
 #[tauri::command]
+#[tracing::instrument(skip(store))]
 pub fn set_allowlist_entry(
     input: SetAllowlistEntryInput,
     store: tauri::State<MockStore>,
@@ -95,6 +99,7 @@ pub fn set_allowlist_entry(
 }
 
 #[tauri::command]
+#[tracing::instrument(skip(store))]
 pub fn list_schedules(account_id: i32, store: tauri::State<MockStore>) -> Vec<ScheduleView> {
     store
         .schedules
@@ -107,6 +112,7 @@ pub fn list_schedules(account_id: i32, store: tauri::State<MockStore>) -> Vec<Sc
 }
 
 #[tauri::command]
+#[tracing::instrument(skip(store))]
 pub fn create_schedule(
     input: CreateScheduleInput,
     store: tauri::State<MockStore>,
@@ -127,6 +133,7 @@ pub fn create_schedule(
 }
 
 #[tauri::command]
+#[tracing::instrument(skip(store))]
 pub fn trigger_run(account_id: i32, store: tauri::State<MockStore>) -> Result<RunView, String> {
     aergia_core::ipc::validate_account_id(account_id)?;
     let mut runs = store.runs.lock().unwrap();
@@ -143,6 +150,7 @@ pub fn trigger_run(account_id: i32, store: tauri::State<MockStore>) -> Result<Ru
 }
 
 #[tauri::command]
+#[tracing::instrument(skip(store))]
 pub fn list_run_history(account_id: i32, store: tauri::State<MockStore>) -> Vec<RunView> {
     store
         .runs
