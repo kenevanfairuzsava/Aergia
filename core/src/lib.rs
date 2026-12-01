@@ -5,6 +5,7 @@ pub mod automation;
 pub mod credential;
 pub mod db;
 pub mod ipc;
+pub mod logging;
 
 pub fn version() -> &'static str {
     env!("CARGO_PKG_VERSION")

@@ -4,6 +4,7 @@ use commands::MockStore;
 
 // Learn more about Tauri commands at https://tauri.app/develop/calling-rust/
 #[tauri::command]
+#[tracing::instrument]
 fn greet(name: &str) -> String {
     format!(
         "Hello, {}! You've been greeted from Rust! (aergia-core v{})",
@@ -14,6 +15,10 @@ fn greet(name: &str) -> String {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let _logging_guard = aergia_core::logging::init_logging()
+        .expect("failed to set up logging");
+    tracing::info!("Aergia starting (core v{})", aergia_core::version());
+
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .manage(MockStore::seeded())
