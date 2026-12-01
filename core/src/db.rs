@@ -3,6 +3,9 @@
 //! The schema is the contract recorded at `contracts/db-schema/v1.sql`;
 //! `migrations/0001_init.sql` is the same SQL applied at runtime.
 
+use std::path::PathBuf;
+
+use directories::ProjectDirs;
 use rusqlite::Connection;
 use rusqlite_migration::{Migrations, M};
 
@@ -14,6 +17,9 @@ fn migrations() -> Migrations<'static> {
 pub enum DbError {
     Sqlite(rusqlite::Error),
     Migration(rusqlite_migration::Error),
+    /// The OS did not report a usable per-user app-data directory.
+    NoAppDataDir,
+    Io(std::io::Error),
 }
 
 impl std::fmt::Display for DbError {
@@ -21,6 +27,8 @@ impl std::fmt::Display for DbError {
         match self {
             DbError::Sqlite(e) => write!(f, "sqlite error: {e}"),
             DbError::Migration(e) => write!(f, "migration error: {e}"),
+            DbError::NoAppDataDir => write!(f, "could not determine a local app-data directory"),
+            DbError::Io(e) => write!(f, "I/O error setting up the database: {e}"),
         }
     }
 }
@@ -37,6 +45,21 @@ impl From<rusqlite_migration::Error> for DbError {
     fn from(e: rusqlite_migration::Error) -> Self {
         DbError::Migration(e)
     }
+}
+
+impl From<std::io::Error> for DbError {
+    fn from(e: std::io::Error) -> Self {
+        DbError::Io(e)
+    }
+}
+
+/// `%LOCALAPPDATA%/Aergia/data/aergia.sqlite3` on Windows (platform-equivalent
+/// elsewhere; the same app-data folder `logging::log_directory` uses).
+pub fn default_db_path() -> Result<PathBuf, DbError> {
+    let dirs = ProjectDirs::from("com", "", "Aergia").ok_or(DbError::NoAppDataDir)?;
+    let dir = dirs.data_local_dir();
+    std::fs::create_dir_all(dir)?;
+    Ok(dir.join("aergia.sqlite3"))
 }
 
 /// Opens the database at `path` (or `:memory:`) and applies every pending
