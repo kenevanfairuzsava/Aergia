@@ -1,0 +1,10 @@
+[package]
+name = "aergia-core"
+version = "0.1.0"
+description = "Aergia core: business logic, independent of the Tauri/Svelte shell"
+edition = "2024"
+
+[lib]
+name = "aergia_core"
+
+[dependencies]
