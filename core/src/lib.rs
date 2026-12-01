@@ -1,6 +1,8 @@
 //! Aergia core: all business logic (automation, scheduling, storage, security)
 //! lives here, with no dependency on Tauri or the frontend shell.
 
+pub mod db;
+
 pub fn version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
