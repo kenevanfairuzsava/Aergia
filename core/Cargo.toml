@@ -10,6 +10,8 @@ name = "aergia_core"
 [dependencies]
 rusqlite = { version = "0.37", features = ["bundled"] }
 rusqlite_migration = "2"
+serde = { version = "1", features = ["derive"] }
+ts-rs = "10"
 
 [dev-dependencies]
 tempfile = "3"
