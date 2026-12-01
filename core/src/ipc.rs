@@ -23,7 +23,7 @@ pub struct AddSiteInput {
     pub base_url: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[ts(export, export_to = "../../src/lib/bindings/")]
 pub struct AllowlistEntryView {
     pub site_id: i32,

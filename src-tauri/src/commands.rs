@@ -1,9 +1,9 @@
 //! Tauri command stubs for the IPC contract in `contracts/ipc/v1.md`.
 //!
 //! Every command validates its input via `aergia_core::ipc` before touching
-//! its store. Sites are persisted in the real SQLite database (T02/T08);
-//! allowlist/schedules/runs are still an in-memory mock, pending the tasks
-//! that wire up their persistence.
+//! its store. Sites and the allowlist are persisted in the real SQLite
+//! database (T02/T08/T09); schedules/runs are still an in-memory mock,
+//! pending the tasks that wire up their persistence.
 
 use std::sync::Mutex;
 
@@ -19,7 +19,6 @@ pub struct AppDb(pub Mutex<rusqlite::Connection>);
 
 #[derive(Default)]
 pub struct MockStore {
-    pub allowlist: Mutex<Vec<AllowlistEntryView>>,
     pub schedules: Mutex<Vec<ScheduleView>>,
     pub runs: Mutex<Vec<RunView>>,
 }
@@ -27,10 +26,6 @@ pub struct MockStore {
 impl MockStore {
     pub fn seeded() -> Self {
         Self {
-            allowlist: Mutex::new(vec![AllowlistEntryView {
-                site_id: 1,
-                enabled: true,
-            }]),
             schedules: Mutex::new(vec![ScheduleView {
                 id: 1,
                 account_id: 1,
@@ -66,26 +61,22 @@ pub fn add_site(input: AddSiteInput, db: tauri::State<AppDb>) -> Result<SiteSumm
 }
 
 #[tauri::command]
-#[tracing::instrument(skip(store))]
-pub fn list_allowlist(store: tauri::State<MockStore>) -> Vec<AllowlistEntryView> {
-    store.allowlist.lock().unwrap().clone()
+#[tracing::instrument(skip(db))]
+pub fn list_allowlist(db: tauri::State<AppDb>) -> Result<Vec<AllowlistEntryView>, String> {
+    let conn = db.0.lock().unwrap();
+    aergia_core::allowlist::list_allowlist(&conn).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-#[tracing::instrument(skip(store))]
+#[tracing::instrument(skip(db))]
 pub fn set_allowlist_entry(
     input: SetAllowlistEntryInput,
-    store: tauri::State<MockStore>,
+    db: tauri::State<AppDb>,
 ) -> Result<AllowlistEntryView, String> {
     validate_set_allowlist_entry(&input)?;
-    let mut allowlist = store.allowlist.lock().unwrap();
-    allowlist.retain(|e| e.site_id != input.site_id);
-    let entry = AllowlistEntryView {
-        site_id: input.site_id,
-        enabled: input.enabled,
-    };
-    allowlist.push(entry.clone());
-    Ok(entry)
+    let conn = db.0.lock().unwrap();
+    aergia_core::allowlist::set_allowlist_entry(&conn, input.site_id, input.enabled)
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
