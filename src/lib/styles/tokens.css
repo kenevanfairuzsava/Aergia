@@ -1,0 +1,65 @@
+/* Design tokens: the only place colors, spacing, radii, and type should be
+   defined as literal values. Everything else references these custom
+   properties (var(--token-name)) instead of hard-coding them. */
+
+:root {
+  /* Color */
+  --color-bg: #f6f6f6;
+  --color-surface: #ffffff;
+  --color-text: #0f0f0f;
+  --color-text-muted: #5c5c5c;
+  --color-border: #e0e0e0;
+  --color-accent: #396cd8;
+  --color-accent-hover: #2d58b3;
+  --color-danger: #c0392b;
+
+  /* Spacing scale */
+  --space-1: 0.25rem;
+  --space-2: 0.5rem;
+  --space-3: 1rem;
+  --space-4: 1.5rem;
+  --space-5: 2rem;
+
+  /* Shape */
+  --radius-sm: 6px;
+  --radius-md: 8px;
+
+  /* Type */
+  --font-sans: Inter, Avenir, Helvetica, Arial, sans-serif;
+  --font-size-base: 16px;
+  --line-height-base: 24px;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --color-bg: #2f2f2f;
+    --color-surface: #242424;
+    --color-text: #f6f6f6;
+    --color-text-muted: #a8a8a8;
+    --color-border: #3f3f3f;
+    --color-accent: #24c8db;
+    --color-accent-hover: #1ea4b4;
+  }
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+}
+
+body {
+  font-family: var(--font-sans);
+  font-size: var(--font-size-base);
+  line-height: var(--line-height-base);
+  color: var(--color-text);
+  background-color: var(--color-bg);
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
