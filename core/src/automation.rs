@@ -16,6 +16,8 @@ pub enum AutomationError {
     BrowserNotFound,
     /// The underlying CDP/chromiumoxide call failed.
     Cdp(chromiumoxide::error::CdpError),
+    /// No element was clicked within the selector picker's timeout.
+    PickerTimedOut,
 }
 
 impl std::fmt::Display for AutomationError {
@@ -25,6 +27,9 @@ impl std::fmt::Display for AutomationError {
                 write!(f, "no installed Chrome or Edge was found on this machine")
             }
             AutomationError::Cdp(e) => write!(f, "browser automation error: {e}"),
+            AutomationError::PickerTimedOut => {
+                write!(f, "no element was clicked before the selector picker timed out")
+            }
         }
     }
 }
@@ -111,7 +116,87 @@ impl ChromiumoxideDriver {
             _handler: join_handle,
         })
     }
+
+    /// Opens (or reuses the current page to visit) `url`, ready for picking.
+    pub async fn open(&self, url: &str) -> Result<(), AutomationError> {
+        self.page.goto(url).await?;
+        Ok(())
+    }
+
+    /// Injects a hover-highlight + click-capture script (per
+    /// `contracts/selectors/v1.md`) and waits for the user to click an
+    /// element on the live page, returning a CSS selector for it.
+    ///
+    /// Takes `&self` (every `chromiumoxide::Page` method does): callers may
+    /// run this concurrently with other page interactions on the same
+    /// driver, which the tests rely on to simulate a click.
+    pub async fn pick_selector(&self, timeout: std::time::Duration) -> Result<String, AutomationError> {
+        use chromiumoxide::cdp::js_protocol::runtime::{AddBindingParams, EventBindingCalled};
+        use futures::StreamExt;
+
+        const BINDING_NAME: &str = "__aergiaReportSelector";
+
+        let mut listener = self.page.event_listener::<EventBindingCalled>().await?;
+        self.page.execute(AddBindingParams::new(BINDING_NAME)).await?;
+        self.page.evaluate(PICKER_SCRIPT).await?;
+
+        let wait_for_click = async {
+            while let Some(event) = listener.next().await {
+                if event.name == BINDING_NAME {
+                    return Some(event.payload.clone());
+                }
+            }
+            None
+        };
+
+        match tokio::time::timeout(timeout, wait_for_click).await {
+            Ok(Some(selector)) => Ok(selector),
+            _ => Err(AutomationError::PickerTimedOut),
+        }
+    }
 }
+
+/// Highlights the hovered element and, on the next click, computes a CSS
+/// selector for it and reports it back to Rust via the `__aergiaReportSelector`
+/// binding, then removes itself. Prevents the click's default action (e.g.
+/// submitting a form) so picking a button doesn't actually trigger it.
+const PICKER_SCRIPT: &str = r#"
+(function () {
+  let highlighted = null;
+
+  function cssSelector(el) {
+    if (el.id) return '#' + el.id;
+    const path = [];
+    while (el && el.nodeType === 1 && path.length < 5) {
+      let part = el.tagName.toLowerCase();
+      if (typeof el.className === 'string' && el.className.trim()) {
+        part += '.' + el.className.trim().split(/\s+/).join('.');
+      }
+      path.unshift(part);
+      el = el.parentElement;
+    }
+    return path.join(' > ');
+  }
+
+  function onMove(e) {
+    if (highlighted) highlighted.style.outline = '';
+    highlighted = e.target;
+    highlighted.style.outline = '2px solid #ff3366';
+  }
+
+  function onClick(e) {
+    e.preventDefault();
+    e.stopPropagation();
+    document.removeEventListener('mousemove', onMove, true);
+    document.removeEventListener('click', onClick, true);
+    if (highlighted) highlighted.style.outline = '';
+    window.__aergiaReportSelector(cssSelector(e.target));
+  }
+
+  document.addEventListener('mousemove', onMove, true);
+  document.addEventListener('click', onClick, true);
+})();
+"#;
 
 #[async_trait]
 impl AutomationDriver for ChromiumoxideDriver {
@@ -183,6 +268,12 @@ impl AutomationDriver for FakeDriver {
 mod tests {
     use super::*;
 
+    /// `cargo test` runs tests in parallel by default; launching several real
+    /// browser instances at once has been observed to make the launch itself
+    /// fail (profile/port contention), so every test that launches a real
+    /// browser acquires this lock first to serialize just that part.
+    static BROWSER_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     #[tokio::test]
     async fn fake_driver_records_calls_and_state() {
         let mut driver = FakeDriver::default();
@@ -220,11 +311,68 @@ mod tests {
             eprintln!("no installed Chrome/Edge found, skipping live browser test");
             return;
         }
+        let _guard = BROWSER_TEST_LOCK.lock().await;
         let mut driver = ChromiumoxideDriver::launch()
             .await
             .expect("should launch and connect to the installed browser");
         driver.navigate("about:blank").await.unwrap();
         let url = driver.current_url().await.expect("should read the page url");
         assert!(!url.is_empty());
+    }
+
+    /// Real end-to-end check for the selector picker (T12, AC-1): drives a
+    /// real chromiumoxide-launched browser against an inline test page and
+    /// triggers the capture with a genuine CDP-dispatched click (the same
+    /// mechanism a real user's click produces from the page's point of
+    /// view) rather than simulated OS-level input, which is unreliable in
+    /// this environment (see the project memory from T08/T09).
+    #[tokio::test]
+    async fn pick_selector_captures_a_clicked_elements_css_selector() {
+        if find_installed_browser().is_none() {
+            eprintln!("no installed Chrome/Edge found, skipping live browser test");
+            return;
+        }
+        let _guard = BROWSER_TEST_LOCK.lock().await;
+        let driver = ChromiumoxideDriver::launch()
+            .await
+            .expect("should launch and connect to the installed browser");
+        driver
+            .open("data:text/html,<html><body><button id=\"submit-btn\">Submit</button></body></html>")
+            .await
+            .expect("should navigate to the test page");
+
+        let (selector_result, click_result) = tokio::join!(
+            driver.pick_selector(std::time::Duration::from_secs(10)),
+            async {
+                // Give the injected picker script a moment to attach its listeners.
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                let element = driver.page.find_element("#submit-btn").await?;
+                element.click().await?;
+                Ok::<(), chromiumoxide::error::CdpError>(())
+            }
+        );
+
+        click_result.expect("the synthetic CDP click should succeed");
+        let selector = selector_result.expect("should capture a selector before timing out");
+        assert_eq!(selector, "#submit-btn");
+    }
+
+    #[tokio::test]
+    async fn pick_selector_times_out_when_nothing_is_clicked() {
+        if find_installed_browser().is_none() {
+            eprintln!("no installed Chrome/Edge found, skipping live browser test");
+            return;
+        }
+        let _guard = BROWSER_TEST_LOCK.lock().await;
+        let driver = ChromiumoxideDriver::launch()
+            .await
+            .expect("should launch and connect to the installed browser");
+        driver
+            .open("data:text/html,<html><body>nothing to click</body></html>")
+            .await
+            .expect("should navigate to the test page");
+
+        let result = driver.pick_selector(std::time::Duration::from_millis(500)).await;
+        assert!(matches!(result, Err(AutomationError::PickerTimedOut)));
     }
 }

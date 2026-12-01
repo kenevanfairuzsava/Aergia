@@ -8,6 +8,7 @@ pub mod credential;
 pub mod db;
 pub mod ipc;
 pub mod logging;
+pub mod selectors;
 pub mod sites;
 
 pub fn version() -> &'static str {

@@ -6,6 +6,7 @@
   import type { SetAllowlistEntryInput } from "$lib/bindings/SetAllowlistEntryInput";
   import type { AccountSummary } from "$lib/bindings/AccountSummary";
   import type { CreateAccountInput } from "$lib/bindings/CreateAccountInput";
+  import type { SelectorView } from "$lib/bindings/SelectorView";
 
   // Proves the IPC contract (contracts/ipc/v1.md) end to end: calls the
   // mock-backed `list_sites`/`add_site` commands and renders their JSON.
@@ -21,6 +22,13 @@
   let newAccountSecret = $state<Record<number, string>>({});
   let addAccountError = $state<Record<number, string>>({});
 
+  // Fixed kind tags, per contracts/selectors/v1.md -- T12's Confirm Page
+  // Selectors tool. Keyed by site_id, then kind.
+  const SELECTOR_KINDS = ["login_username", "login_password", "login_submit", "checkin_status"] as const;
+  let selectorValues = $state<Record<number, Record<string, string>>>({});
+  let selectorPickerOpenFor = $state<number | null>(null);
+  let selectorError = $state<Record<number, string>>({});
+
   async function loadSites() {
     sites = await invoke<SiteSummary[]>("list_sites");
   }
@@ -31,6 +39,45 @@
 
   async function loadAccounts(siteId: number) {
     accountsBySite[siteId] = await invoke<AccountSummary[]>("list_accounts", { siteId });
+  }
+
+  async function loadSelectors(siteId: number) {
+    const saved = await invoke<SelectorView[]>("list_selectors", { siteId });
+    const values: Record<string, string> = {};
+    for (const kind of SELECTOR_KINDS) values[kind] = "";
+    for (const s of saved) values[s.kind] = s.selector_value;
+    selectorValues[siteId] = values;
+  }
+
+  async function openPicker(siteId: number) {
+    selectorError[siteId] = "";
+    try {
+      await invoke("open_selector_picker", { siteId });
+      selectorPickerOpenFor = siteId;
+    } catch (err) {
+      selectorError[siteId] = String(err);
+    }
+  }
+
+  async function closePicker(siteId: number) {
+    await invoke("close_selector_picker");
+    selectorPickerOpenFor = null;
+  }
+
+  async function pickSelector(siteId: number, kind: string) {
+    selectorError[siteId] = "";
+    try {
+      const captured = await invoke<string>("pick_selector", { kind });
+      if (!selectorValues[siteId]) selectorValues[siteId] = {};
+      selectorValues[siteId][kind] = captured;
+    } catch (err) {
+      selectorError[siteId] = String(err);
+    }
+  }
+
+  async function saveSelector(siteId: number, kind: string) {
+    const selectorValue = selectorValues[siteId]?.[kind] ?? "";
+    await invoke<SelectorView>("save_selector", { siteId, kind, selectorValue });
   }
 
   function isAllowed(siteId: number): boolean {
@@ -53,6 +100,7 @@
       newSiteUrl = "";
       await loadSites();
       await loadAccounts(site.id);
+      await loadSelectors(site.id);
     } catch (err) {
       addSiteError = String(err);
     }
@@ -79,7 +127,10 @@
   }
 
   loadSites().then(() => {
-    for (const site of sites) loadAccounts(site.id);
+    for (const site of sites) {
+      loadAccounts(site.id);
+      loadSelectors(site.id);
+    }
   });
   loadAllowlist();
 </script>
@@ -119,6 +170,41 @@
         </form>
         {#if addAccountError[site.id]}
           <p class="error">{addAccountError[site.id]}</p>
+        {/if}
+      </div>
+
+      <div class="selectors">
+        <div class="selectors-header">
+          <span>Page selectors</span>
+          {#if selectorPickerOpenFor === site.id}
+            <button type="button" onclick={() => closePicker(site.id)}>Close picker</button>
+          {:else}
+            <button type="button" onclick={() => openPicker(site.id)}>Open picker</button>
+          {/if}
+        </div>
+        {#each SELECTOR_KINDS as kind (kind)}
+          <div class="selector-row">
+            <span class="selector-kind">{kind}</span>
+            <input
+              placeholder="CSS selector"
+              value={selectorValues[site.id]?.[kind] ?? ""}
+              oninput={(e) => {
+                if (!selectorValues[site.id]) selectorValues[site.id] = {};
+                selectorValues[site.id][kind] = e.currentTarget.value;
+              }}
+            />
+            <button
+              type="button"
+              disabled={selectorPickerOpenFor !== site.id}
+              onclick={() => pickSelector(site.id, kind)}
+            >
+              Pick on page
+            </button>
+            <button type="button" onclick={() => saveSelector(site.id, kind)}>Save</button>
+          </div>
+        {/each}
+        {#if selectorError[site.id]}
+          <p class="error">{selectorError[site.id]}</p>
         {/if}
       </div>
     </li>
@@ -179,6 +265,38 @@
     padding: 0;
     font-size: 0.9em;
     color: var(--color-text-muted);
+  }
+
+  .selectors {
+    margin-top: var(--space-2);
+    padding-top: var(--space-2);
+    border-top: 1px solid var(--color-border);
+  }
+
+  .selectors-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: var(--space-2);
+    font-weight: 500;
+  }
+
+  .selector-row {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+    margin-bottom: var(--space-1);
+  }
+
+  .selector-kind {
+    width: 9em;
+    flex-shrink: 0;
+    font-size: 0.9em;
+    color: var(--color-text-muted);
+  }
+
+  .selector-row input {
+    flex: 1;
   }
 
   .add-site,

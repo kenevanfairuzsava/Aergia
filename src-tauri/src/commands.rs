@@ -7,16 +7,23 @@
 
 use std::sync::Mutex;
 
+use aergia_core::automation::ChromiumoxideDriver;
 use aergia_core::ipc::{
     validate_add_site, validate_create_account, validate_create_schedule,
     validate_set_allowlist_entry, AccountSummary, AddSiteInput, AllowlistEntryView,
-    CreateAccountInput, CreateScheduleInput, RunView, ScheduleView, SetAllowlistEntryInput,
-    SiteSummary,
+    CreateAccountInput, CreateScheduleInput, RunView, ScheduleView, SelectorView,
+    SetAllowlistEntryInput, SiteSummary,
 };
 
 /// The app's real SQLite connection (migrated at startup), managed as Tauri
 /// state. Guarded by a `Mutex` since `rusqlite::Connection` is `!Sync`.
 pub struct AppDb(pub Mutex<rusqlite::Connection>);
+
+/// The one currently open selector-picker session (T12), if any: which site
+/// it's for and the browser driver driving it. An async `Mutex` because
+/// picker commands hold it across `.await` points.
+#[derive(Default)]
+pub struct PickerSession(pub tokio::sync::Mutex<Option<(i32, ChromiumoxideDriver)>>);
 
 #[derive(Default)]
 pub struct MockStore {
@@ -77,6 +84,77 @@ pub fn create_account(input: CreateAccountInput, db: tauri::State<AppDb>) -> Res
 pub fn list_accounts(site_id: i32, db: tauri::State<AppDb>) -> Result<Vec<AccountSummary>, String> {
     let conn = db.0.lock().unwrap();
     aergia_core::accounts::list_accounts(&conn, site_id).map_err(|e| e.to_string())
+}
+
+/// Launches a (visible) browser and navigates it to `site_id`'s URL, ready
+/// for [`pick_selector`] calls. Closes any session already open first.
+#[tauri::command]
+#[tracing::instrument(skip(db, picker))]
+pub async fn open_selector_picker(
+    site_id: i32,
+    db: tauri::State<'_, AppDb>,
+    picker: tauri::State<'_, PickerSession>,
+) -> Result<(), String> {
+    aergia_core::ipc::validate_site_id(site_id)?;
+    let base_url = {
+        let conn = db.0.lock().unwrap();
+        aergia_core::sites::list_sites(&conn)
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .find(|s| s.id == site_id)
+            .ok_or_else(|| "site not found".to_string())?
+            .base_url
+    };
+
+    let driver = ChromiumoxideDriver::launch().await.map_err(|e| e.to_string())?;
+    driver.open(&base_url).await.map_err(|e| e.to_string())?;
+
+    *picker.0.lock().await = Some((site_id, driver));
+    Ok(())
+}
+
+/// Waits for the user to click an element on the open picker page and
+/// returns a CSS selector for it (not yet saved -- the frontend shows it for
+/// confirmation first, per AC-2).
+#[tauri::command]
+#[tracing::instrument(skip(picker))]
+pub async fn pick_selector(kind: String, picker: tauri::State<'_, PickerSession>) -> Result<String, String> {
+    tracing::debug!(%kind, "waiting for a click to capture its selector");
+    let session = picker.0.lock().await;
+    let (_, driver) = session
+        .as_ref()
+        .ok_or_else(|| "no selector picker session is open".to_string())?;
+    driver
+        .pick_selector(std::time::Duration::from_secs(120))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Closes the open picker session's browser, if any.
+#[tauri::command]
+#[tracing::instrument(skip(picker))]
+pub async fn close_selector_picker(picker: tauri::State<'_, PickerSession>) -> Result<(), String> {
+    *picker.0.lock().await = None; // dropping ChromiumoxideDriver closes the browser
+    Ok(())
+}
+
+#[tauri::command]
+#[tracing::instrument(skip(db))]
+pub fn save_selector(
+    site_id: i32,
+    kind: String,
+    selector_value: String,
+    db: tauri::State<AppDb>,
+) -> Result<SelectorView, String> {
+    let conn = db.0.lock().unwrap();
+    aergia_core::selectors::save_selector(&conn, site_id, &kind, &selector_value).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+#[tracing::instrument(skip(db))]
+pub fn list_selectors(site_id: i32, db: tauri::State<AppDb>) -> Result<Vec<SelectorView>, String> {
+    let conn = db.0.lock().unwrap();
+    aergia_core::selectors::list_selectors(&conn, site_id).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
