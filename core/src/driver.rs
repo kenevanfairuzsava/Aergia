@@ -1,5 +1,5 @@
 //! Browser Automation Driver core (documented at
-//! `contracts/browser-driver/v3.md`): given an account, drives the
+//! `contracts/browser-driver/v4.md`): given an account, drives the
 //! installed browser (T07) through the login + check-in flow using that
 //! account's site's confirmed selectors (T12) and decrypted credentials
 //! (T10), after first checking the allowlist (T09). No UI or Tauri
@@ -15,6 +15,11 @@
 //! And verifies the result (T16) rather than assuming success from a
 //! successful click: [`verify_checkin`] decides from the `checkin_status`
 //! element's own text whether the run is confirmed.
+//!
+//! And checks for a duplicate before acting at all (T17): the same
+//! `checkin_status` element is read -- and judged with the same
+//! [`verify_checkin`] -- right before the check-in action, skipping it
+//! entirely if today's attendance is already showing.
 
 use std::time::Duration;
 
@@ -50,6 +55,11 @@ pub enum RunOutcome {
     /// reported as an `Err` either, since nothing about the automation
     /// itself failed.
     Unverified,
+    /// The `checkin_status` element already showed confirmation evidence
+    /// *before* the check-in action was taken (T17): attendance was
+    /// already recorded today, so the action was skipped rather than
+    /// repeated. Matches `runs.status`'s existing `skipped_duplicate` value.
+    SkippedDuplicate,
     /// A human-verification step (CAPTCHA/OTP/MFA) was detected and had not
     /// cleared by `human_verification_timeout` (T15, AC-4): needs a
     /// person's attention, not silently failed.
@@ -264,6 +274,22 @@ pub async fn run_checkin<D: AutomationDriver>(
         }
     }
 
+    // T17: read the live page state before taking the check-in action --
+    // never from local history -- and skip the action if it already shows
+    // confirmation evidence for today. Reuses verify_checkin (T16) so
+    // "evidence of completion" means the same thing whether read before or
+    // after the check-in click, against the same selector.
+    let pre_check_status_text = driver.read_text(&status_selector).await?;
+    if verify_checkin(&pre_check_status_text) {
+        return Ok(RunResult {
+            outcome: RunOutcome::SkippedDuplicate,
+            message: format!(
+                "already recorded for today (status: \"{pre_check_status_text}\"); skipping the check-in action"
+            ),
+            checkin_status_text: Some(pre_check_status_text),
+        });
+    }
+
     driver.click(&status_selector).await?;
     let checkin_status_text = driver.read_text(&status_selector).await?;
 
@@ -309,8 +335,17 @@ mod tests {
         let conn = open_and_migrate(":memory:").unwrap();
         let (_site_id, account_id) = fully_configured_site(&conn);
 
-        let mut driver = FakeDriver::default();
-        driver.texts.insert("#status".to_string(), "Checked in at 08:01".to_string());
+        // #status starts blank (no attendance yet, AC-2 of T17) and only
+        // gets its confirmation text once the check-in action itself is
+        // clicked -- the way a real page's status element works, and the
+        // only way a FakeDriver can tell apart T17's pre-check read from
+        // T16's post-click read.
+        let mut driver = RecordsStatusOnClick {
+            inner: FakeDriver::default(),
+            status_selector: "#status".to_string(),
+            confirmation_text: "Checked in at 08:01".to_string(),
+            clicked: false,
+        };
 
         let result = run_checkin(&conn, &mut driver, account_id, Duration::from_secs(1))
             .await
@@ -319,7 +354,7 @@ mod tests {
         assert_eq!(result.outcome, RunOutcome::Succeeded);
         assert_eq!(result.checkin_status_text.as_deref(), Some("Checked in at 08:01"));
         assert_eq!(
-            driver.calls,
+            driver.inner.calls,
             vec![
                 "navigate:https://example.com",
                 "fill:#username=alice",
@@ -399,9 +434,16 @@ mod tests {
             <html><body>\
             <input id=\"user\" />\
             <input id=\"pass\" type=\"password\" />\
-            <button id=\"go\" onclick=\"document.getElementById('status').textContent='done'\">Login</button>\
-            <span id=\"status\">pending</span>\
+            <button id=\"go\">Login</button>\
+            <span id=\"status\" style=\"display:inline-block;width:10px;height:10px;\" \
+            onclick=\"this.textContent='done'\"></span>\
             </body></html>";
+        // #status's own click (the check-in action, per run_checkin) is
+        // what sets its text, separately from #go's login submit -- not
+        // the submit button itself. If #go set #status too, T17's
+        // pre-check (reading #status right after login, before the
+        // check-in action) would see it already "done" and skip the
+        // action as a false duplicate.
 
         let conn = open_and_migrate(":memory:").unwrap();
         let site = crate::sites::insert_site(&conn, "Test Page", TEST_PAGE).unwrap();
@@ -446,11 +488,16 @@ mod tests {
             <input id=\"user\" />\
             <input id=\"pass\" type=\"password\" />\
             <button id=\"go\" onclick=\"document.getElementById('verify').textContent='Verifying...';\
-            setTimeout(function(){document.getElementById('verify').textContent='';\
-            document.getElementById('status').textContent='done';},300);\">Login</button>\
+            setTimeout(function(){document.getElementById('verify').textContent='';},300);\">Login</button>\
             <span id=\"verify\"></span>\
-            <span id=\"status\">pending</span>\
+            <span id=\"status\" style=\"display:inline-block;width:10px;height:10px;\" \
+            onclick=\"this.textContent='done'\"></span>\
             </body></html>";
+        // As in the T16/T17 test page above, #status's own click is what
+        // sets its text -- the simulated verification clearing (#go's
+        // onclick/setTimeout) only ever touches #verify, never #status,
+        // so T17's pre-check still sees #status blank once verification
+        // clears and the check-in action genuinely still has to run.
 
         let conn = open_and_migrate(":memory:").unwrap();
         let site = crate::sites::insert_site(&conn, "Test Page With Verification", TEST_PAGE).unwrap();
@@ -511,18 +558,67 @@ mod tests {
         }
     }
 
+    /// A driver wrapper (generic over any inner [`AutomationDriver`], so it
+    /// composes with [`ClearsAfterNReads`]) whose `click(status_selector)`
+    /// is what makes that selector start reading `confirmation_text` --
+    /// simulating a real page where the status element only shows
+    /// confirmation once the check-in action actually runs. Needed so a
+    /// test can tell T17's pre-click (duplicate-check) read apart from
+    /// T16's post-click (verification) read, the way they differ on a real
+    /// page but never would against a static [`FakeDriver`] alone.
+    struct RecordsStatusOnClick<D> {
+        inner: D,
+        status_selector: String,
+        confirmation_text: String,
+        clicked: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl<D: AutomationDriver> AutomationDriver for RecordsStatusOnClick<D> {
+        async fn navigate(&mut self, url: &str) -> Result<(), AutomationError> {
+            self.inner.navigate(url).await
+        }
+        async fn fill(&mut self, selector: &str, value: &str) -> Result<(), AutomationError> {
+            self.inner.fill(selector, value).await
+        }
+        async fn click(&mut self, selector: &str) -> Result<(), AutomationError> {
+            if selector == self.status_selector {
+                self.clicked = true;
+            }
+            self.inner.click(selector).await
+        }
+        async fn read_text(&mut self, selector: &str) -> Result<String, AutomationError> {
+            if selector == self.status_selector && self.clicked {
+                return Ok(self.confirmation_text.clone());
+            }
+            self.inner.read_text(selector).await
+        }
+        async fn current_url(&mut self) -> Result<String, AutomationError> {
+            self.inner.current_url().await
+        }
+    }
+
     #[tokio::test]
     async fn pauses_for_human_verification_and_resumes_once_it_clears() {
         let conn = open_and_migrate(":memory:").unwrap();
         let (site_id, account_id) = fully_configured_site(&conn);
         selectors::save_selector(&conn, site_id, HUMAN_VERIFICATION_KIND, "#verify").unwrap();
 
-        let mut driver = ClearsAfterNReads {
-            inner: FakeDriver::default(),
-            verify_selector: "#verify".to_string(),
-            remaining_showing_reads: 2,
+        // #status starts blank (T17's duplicate check must see no
+        // attendance yet) and only gets its confirmation text once the
+        // check-in action is clicked -- composed on top of ClearsAfterNReads
+        // so this one test still covers both the T15 pause and the T16/T17
+        // status-reading behavior together.
+        let mut driver = RecordsStatusOnClick {
+            inner: ClearsAfterNReads {
+                inner: FakeDriver::default(),
+                verify_selector: "#verify".to_string(),
+                remaining_showing_reads: 2,
+            },
+            status_selector: "#status".to_string(),
+            confirmation_text: "Checked in at 08:01".to_string(),
+            clicked: false,
         };
-        driver.inner.texts.insert("#status".to_string(), "Checked in at 08:01".to_string());
 
         let result = run_checkin(&conn, &mut driver, account_id, Duration::from_secs(5))
             .await
@@ -531,10 +627,10 @@ mod tests {
         assert_eq!(result.outcome, RunOutcome::Succeeded);
         assert_eq!(result.checkin_status_text.as_deref(), Some("Checked in at 08:01"));
         assert!(
-            !driver.inner.calls.iter().any(|c| c.contains("#verify")),
+            !driver.inner.inner.calls.iter().any(|c| c.contains("#verify")),
             "the verification element itself should only ever be read, never clicked or filled \
              (AC-3): {:?}",
-            driver.inner.calls
+            driver.inner.inner.calls
         );
     }
 
@@ -567,8 +663,12 @@ mod tests {
         // fully_configured_site only saves the 4 required kinds -- no
         // human_verification selector here.
 
-        let mut driver = FakeDriver::default();
-        driver.texts.insert("#status".to_string(), "Checked in at 08:01".to_string());
+        let mut driver = RecordsStatusOnClick {
+            inner: FakeDriver::default(),
+            status_selector: "#status".to_string(),
+            confirmation_text: "Checked in at 08:01".to_string(),
+            clicked: false,
+        };
 
         let result = run_checkin(&conn, &mut driver, account_id, Duration::from_millis(50))
             .await
@@ -605,6 +705,66 @@ mod tests {
             driver.calls.contains(&"click:#status".to_string()),
             "the check-in action should still have been attempted: {:?}",
             driver.calls
+        );
+    }
+
+    #[tokio::test]
+    async fn skips_the_check_in_action_when_attendance_is_already_recorded() {
+        let conn = open_and_migrate(":memory:").unwrap();
+        let (_site_id, account_id) = fully_configured_site(&conn);
+
+        // The page already shows a confirmation -- a previous run today,
+        // or the user did it manually -- before this run clicks anything.
+        let mut driver = FakeDriver::default();
+        driver.texts.insert("#status".to_string(), "Checked in at 07:45".to_string());
+
+        let result = run_checkin(&conn, &mut driver, account_id, Duration::from_secs(1))
+            .await
+            .unwrap();
+
+        assert_eq!(result.outcome, RunOutcome::SkippedDuplicate);
+        assert_eq!(result.checkin_status_text.as_deref(), Some("Checked in at 07:45"));
+        assert!(
+            !driver.calls.iter().any(|c| c == "click:#status"),
+            "the check-in action should never run once today's attendance is already showing \
+             (AC-1): {:?}",
+            driver.calls
+        );
+        assert_eq!(
+            driver.calls,
+            vec![
+                "navigate:https://example.com",
+                "fill:#username=alice",
+                "fill:#password=hunter2-correct",
+                "click:#submit",
+            ],
+            "login itself should still happen -- only the check-in action is skipped"
+        );
+    }
+
+    #[tokio::test]
+    async fn proceeds_to_the_check_in_action_when_no_attendance_is_recorded_yet() {
+        let conn = open_and_migrate(":memory:").unwrap();
+        let (_site_id, account_id) = fully_configured_site(&conn);
+
+        // #status starts blank (AC-2): nothing recorded yet, so the
+        // check-in action must actually run.
+        let mut driver = RecordsStatusOnClick {
+            inner: FakeDriver::default(),
+            status_selector: "#status".to_string(),
+            confirmation_text: "Checked in at 08:01".to_string(),
+            clicked: false,
+        };
+
+        let result = run_checkin(&conn, &mut driver, account_id, Duration::from_secs(1))
+            .await
+            .unwrap();
+
+        assert_eq!(result.outcome, RunOutcome::Succeeded);
+        assert!(
+            driver.inner.calls.iter().any(|c| c == "click:#status"),
+            "the check-in action should have run: {:?}",
+            driver.inner.calls
         );
     }
 }
