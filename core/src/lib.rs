@@ -9,6 +9,7 @@ pub mod db;
 pub mod driver;
 pub mod ipc;
 pub mod logging;
+pub mod login_config;
 pub mod selectors;
 pub mod sites;
 

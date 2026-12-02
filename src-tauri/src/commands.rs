@@ -9,9 +9,10 @@ use std::sync::Mutex;
 
 use aergia_core::automation::ChromiumoxideDriver;
 use aergia_core::ipc::{
-    validate_add_site, validate_create_account, validate_create_schedule,
-    validate_set_allowlist_entry, AccountSummary, AddSiteInput, AllowlistEntryView,
-    CreateAccountInput, CreateScheduleInput, RunView, ScheduleView, SelectorView,
+    validate_add_site, validate_configure_login_workflow, validate_create_account,
+    validate_create_schedule, validate_set_allowlist_entry, AccountSummary, AddSiteInput,
+    AllowlistEntryView, ConfigureLoginWorkflowInput, CreateAccountInput, CreateScheduleInput,
+    LoginConfigView, LoginReadinessView, RunView, ScheduleView, SelectorView,
     SetAllowlistEntryInput, SiteSummary,
 };
 
@@ -155,6 +156,32 @@ pub fn save_selector(
 pub fn list_selectors(site_id: i32, db: tauri::State<AppDb>) -> Result<Vec<SelectorView>, String> {
     let conn = db.0.lock().unwrap();
     aergia_core::selectors::list_selectors(&conn, site_id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+#[tracing::instrument(skip(db))]
+pub fn configure_login_workflow(
+    input: ConfigureLoginWorkflowInput,
+    db: tauri::State<AppDb>,
+) -> Result<LoginConfigView, String> {
+    validate_configure_login_workflow(&input)?;
+    let conn = db.0.lock().unwrap();
+    aergia_core::login_config::save_login_config(&conn, input.site_id, input.account_id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+#[tracing::instrument(skip(db))]
+pub fn get_login_config(site_id: i32, db: tauri::State<AppDb>) -> Result<Option<LoginConfigView>, String> {
+    let conn = db.0.lock().unwrap();
+    aergia_core::login_config::get_login_config(&conn, site_id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+#[tracing::instrument(skip(db))]
+pub fn get_login_readiness(site_id: i32, db: tauri::State<AppDb>) -> Result<LoginReadinessView, String> {
+    let conn = db.0.lock().unwrap();
+    aergia_core::login_config::check_readiness(&conn, site_id).map_err(|e| e.to_string())
 }
 
 #[tauri::command]

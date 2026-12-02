@@ -10,7 +10,10 @@ use rusqlite::Connection;
 use rusqlite_migration::{Migrations, M};
 
 fn migrations() -> Migrations<'static> {
-    Migrations::new(vec![M::up(include_str!("../migrations/0001_init.sql"))])
+    Migrations::new(vec![
+        M::up(include_str!("../migrations/0001_init.sql")),
+        M::up(include_str!("../migrations/0002_login_config.sql")),
+    ])
 }
 
 #[derive(Debug)]
@@ -87,6 +90,7 @@ mod tests {
         "allowlist_entries",
         "schedules",
         "runs",
+        "login_configs",
     ];
 
     fn table_names(conn: &Connection) -> Vec<String> {

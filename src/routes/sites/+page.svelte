@@ -7,6 +7,9 @@
   import type { AccountSummary } from "$lib/bindings/AccountSummary";
   import type { CreateAccountInput } from "$lib/bindings/CreateAccountInput";
   import type { SelectorView } from "$lib/bindings/SelectorView";
+  import type { LoginConfigView } from "$lib/bindings/LoginConfigView";
+  import type { ConfigureLoginWorkflowInput } from "$lib/bindings/ConfigureLoginWorkflowInput";
+  import type { LoginReadinessView } from "$lib/bindings/LoginReadinessView";
 
   // Proves the IPC contract (contracts/ipc/v1.md) end to end: calls the
   // mock-backed `list_sites`/`add_site` commands and renders their JSON.
@@ -28,6 +31,13 @@
   let selectorValues = $state<Record<number, Record<string, string>>>({});
   let selectorPickerOpenFor = $state<number | null>(null);
   let selectorError = $state<Record<number, string>>({});
+
+  // Which stored account (credential) each site's automated login uses
+  // (T11). Keyed by site_id; never carries the secret, only account_id.
+  let loginConfigBySite = $state<Record<number, LoginConfigView | null>>({});
+  let loginReadinessBySite = $state<Record<number, LoginReadinessView | null>>({});
+  let selectedLoginAccount = $state<Record<number, string>>({});
+  let loginConfigError = $state<Record<number, string>>({});
 
   async function loadSites() {
     sites = await invoke<SiteSummary[]>("list_sites");
@@ -78,6 +88,32 @@
   async function saveSelector(siteId: number, kind: string) {
     const selectorValue = selectorValues[siteId]?.[kind] ?? "";
     await invoke<SelectorView>("save_selector", { siteId, kind, selectorValue });
+    // Login readiness depends on which selectors are confirmed.
+    await loadLoginConfig(siteId);
+  }
+
+  async function loadLoginConfig(siteId: number) {
+    loginConfigBySite[siteId] = await invoke<LoginConfigView | null>("get_login_config", { siteId });
+    loginReadinessBySite[siteId] = await invoke<LoginReadinessView>("get_login_readiness", { siteId });
+    if (loginConfigBySite[siteId]) {
+      selectedLoginAccount[siteId] = String(loginConfigBySite[siteId]!.account_id);
+    }
+  }
+
+  async function saveLoginConfig(siteId: number) {
+    loginConfigError[siteId] = "";
+    const accountId = Number(selectedLoginAccount[siteId]);
+    if (!accountId) {
+      loginConfigError[siteId] = "choose an account first";
+      return;
+    }
+    const input: ConfigureLoginWorkflowInput = { site_id: siteId, account_id: accountId };
+    try {
+      await invoke<LoginConfigView>("configure_login_workflow", { input });
+      await loadLoginConfig(siteId);
+    } catch (err) {
+      loginConfigError[siteId] = String(err);
+    }
   }
 
   function isAllowed(siteId: number): boolean {
@@ -101,6 +137,7 @@
       await loadSites();
       await loadAccounts(site.id);
       await loadSelectors(site.id);
+      await loadLoginConfig(site.id);
     } catch (err) {
       addSiteError = String(err);
     }
@@ -121,6 +158,7 @@
       newAccountUsername[siteId] = "";
       newAccountSecret[siteId] = "";
       await loadAccounts(siteId);
+      await loadLoginConfig(siteId);
     } catch (err) {
       addAccountError[siteId] = String(err);
     }
@@ -130,6 +168,7 @@
     for (const site of sites) {
       loadAccounts(site.id);
       loadSelectors(site.id);
+      loadLoginConfig(site.id);
     }
   });
   loadAllowlist();
@@ -205,6 +244,29 @@
         {/each}
         {#if selectorError[site.id]}
           <p class="error">{selectorError[site.id]}</p>
+        {/if}
+      </div>
+
+      <div class="login-config">
+        <div class="login-config-header">
+          <span>Login configuration</span>
+        </div>
+        <div class="login-config-row">
+          <select bind:value={selectedLoginAccount[site.id]}>
+            <option value="">Choose an account…</option>
+            {#each accountsBySite[site.id] ?? [] as account (account.id)}
+              <option value={String(account.id)}>{account.label} ({account.username})</option>
+            {/each}
+          </select>
+          <button type="button" onclick={() => saveLoginConfig(site.id)}>Save</button>
+        </div>
+        {#if loginConfigError[site.id]}
+          <p class="error">{loginConfigError[site.id]}</p>
+        {/if}
+        {#if loginReadinessBySite[site.id] && !loginReadinessBySite[site.id]?.ready}
+          <p class="error">
+            Not ready to run: {loginReadinessBySite[site.id]?.missing.join("; ")}
+          </p>
         {/if}
       </div>
     </li>
@@ -299,6 +361,26 @@
     flex: 1;
   }
 
+  .login-config {
+    margin-top: var(--space-2);
+    padding-top: var(--space-2);
+    border-top: 1px solid var(--color-border);
+  }
+
+  .login-config-header {
+    margin-bottom: var(--space-2);
+    font-weight: 500;
+  }
+
+  .login-config-row {
+    display: flex;
+    gap: var(--space-2);
+  }
+
+  .login-config-row select {
+    flex: 1;
+  }
+
   .add-site,
   .add-account {
     display: flex;
@@ -306,6 +388,7 @@
   }
 
   input,
+  select,
   button {
     border-radius: var(--radius-sm);
     border: 1px solid var(--color-border);
