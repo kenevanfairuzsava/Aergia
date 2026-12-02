@@ -118,6 +118,15 @@ impl ChromiumoxideDriver {
             .await
             .map_err(AutomationError::from)?;
 
+        // T14, AC-2: Windows (and other OSes) can suppress a newly
+        // launched process's window from stealing focus -- this
+        // environment's own GUI automation is a known example (see
+        // project memory). Explicitly bringing the page to the front over
+        // CDP, rather than relying on whatever the OS grants a fresh
+        // window by default, is what makes "visible" actually mean
+        // "in front of whatever else is open" every time.
+        page.bring_to_front().await.map_err(AutomationError::from)?;
+
         Ok(Self {
             _browser: browser,
             page,
@@ -320,6 +329,37 @@ mod tests {
         driver.navigate("about:blank").await.unwrap();
         let url = driver.current_url().await.expect("should read the page url");
         assert!(!url.is_empty());
+    }
+
+    /// Real end-to-end check (T14, AC-1/AC-3): Chrome's own `navigator.userAgent`
+    /// names itself "HeadlessChrome" when launched with `--headless` --
+    /// the only way that could appear here is if something re-enabled
+    /// headless mode despite `launch`'s hardcoded `.with_head()`, so this
+    /// is a direct regression guard against that, not just a compile-time
+    /// check that the right builder method was called.
+    #[tokio::test]
+    async fn launches_in_a_non_headless_window() {
+        if find_installed_browser().is_none() {
+            eprintln!("no installed Chrome/Edge found, skipping live browser test");
+            return;
+        }
+        let _guard = BROWSER_TEST_LOCK.lock().await;
+        let driver = ChromiumoxideDriver::launch()
+            .await
+            .expect("should launch and connect to the installed browser");
+
+        let user_agent: String = driver
+            .page
+            .evaluate("navigator.userAgent")
+            .await
+            .expect("should evaluate navigator.userAgent")
+            .into_value()
+            .expect("navigator.userAgent should be a string");
+
+        assert!(
+            !user_agent.contains("Headless"),
+            "expected a visible (non-headless) browser, got user agent: {user_agent}"
+        );
     }
 
     /// Real end-to-end check for the selector picker (T12, AC-1): drives a
