@@ -1,29 +1,58 @@
 //! Browser Automation Driver core (documented at
-//! `contracts/browser-driver/v1.md`): given an account, drives the
+//! `contracts/browser-driver/v2.md`): given an account, drives the
 //! installed browser (T07) through the login + check-in flow using that
 //! account's site's confirmed selectors (T12) and decrypted credentials
 //! (T10), after first checking the allowlist (T09). No UI or Tauri
 //! concerns here -- callable identically from a manual or scheduled
 //! trigger, which only ever need an `account_id`.
+//!
+//! Also pauses for human verification (T15): if the site has a
+//! `human_verification` selector confirmed (T12) and it's showing after
+//! login, the run waits for the user to clear it in the (always-visible,
+//! T07) browser window, up to a timeout, rather than ever trying to solve
+//! or script past it.
+
+use std::time::Duration;
 
 use rusqlite::Connection;
 
 use crate::accounts::{self, AccountsError};
 use crate::allowlist::{self, AllowlistError};
 use crate::automation::{AutomationDriver, AutomationError};
-use crate::selectors::{self, SelectorsError};
+use crate::selectors::{self, SelectorsError, HUMAN_VERIFICATION_KIND};
 use crate::sites::{self, SitesError};
 
-/// The outcome of one check-in attempt. Always returned on a run that got
-/// past setup (allowlist/selectors/credentials all resolved); setup
-/// failures are reported as [`DriverError`] instead, since nothing in the
-/// browser was attempted for those.
+/// How often [`run_checkin`] re-checks whether a detected human-
+/// verification step has cleared.
+const HUMAN_VERIFICATION_POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+/// The timeout production callers should pass to [`run_checkin`] for its
+/// `human_verification_timeout` parameter; tests use a much shorter one so
+/// the timeout path doesn't make the suite slow.
+pub const DEFAULT_HUMAN_VERIFICATION_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// What happened on a run that got past setup (allowlist/selectors/
+/// credentials all resolved). Setup failures are reported as
+/// [`DriverError`] instead, since nothing in the browser was attempted for
+/// those.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunOutcome {
+    Succeeded,
+    /// A human-verification step (CAPTCHA/OTP/MFA) was detected and had not
+    /// cleared by `human_verification_timeout` (T15, AC-4): needs a
+    /// person's attention, not silently failed.
+    AwaitingHuman,
+}
+
+/// The outcome of one check-in attempt. See [`RunOutcome`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct RunResult {
-    pub succeeded: bool,
+    pub outcome: RunOutcome,
     pub message: String,
     /// The text read from the `checkin_status` element after the run, if
     /// any -- the primitive later tasks (T16) build result verification on.
+    /// `None` when the run paused for human verification: the check-in
+    /// action was never reached.
     pub checkin_status_text: Option<String>,
 }
 
@@ -105,6 +134,43 @@ fn find_selector(all: &[crate::ipc::SelectorView], kind: &'static str) -> Result
         .ok_or(DriverError::MissingSelector(kind))
 }
 
+/// Like [`find_selector`], but for a kind that's allowed to be absent
+/// (`human_verification`, T15): no selector saved just means this site
+/// never shows one, not a setup error.
+fn find_selector_opt(all: &[crate::ipc::SelectorView], kind: &str) -> Option<String> {
+    all.iter().find(|s| s.kind == kind).map(|s| s.selector_value.clone())
+}
+
+/// Whether `selector` currently matches a visibly non-empty element on the
+/// page -- the per-site heuristic T15 calls for, since there's no
+/// universal CAPTCHA/OTP signature. A selector that matches nothing (the
+/// expected case on every normal run) reads the same as one with no text,
+/// not as a [`DriverError`]: absence is never treated as a setup failure.
+async fn human_verification_showing<D: AutomationDriver>(driver: &mut D, selector: &str) -> bool {
+    matches!(driver.read_text(selector).await, Ok(text) if !text.trim().is_empty())
+}
+
+/// Polls `selector` until it stops showing (returns `true`) or `timeout`
+/// elapses (returns `false`). Never clicks, fills, or otherwise acts on
+/// the verification element itself (AC-3) -- only reads it.
+async fn wait_for_human_verification_to_clear<D: AutomationDriver>(
+    driver: &mut D,
+    selector: &str,
+    timeout: Duration,
+) -> bool {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if !human_verification_showing(driver, selector).await {
+            return true;
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return false;
+        }
+        tokio::time::sleep(HUMAN_VERIFICATION_POLL_INTERVAL.min(remaining)).await;
+    }
+}
+
 /// Logs in and performs the check-in action for `account_id`, driving
 /// `driver` (a real [`crate::automation::ChromiumoxideDriver`] or, in
 /// tests, [`crate::automation::FakeDriver`]).
@@ -116,11 +182,16 @@ fn find_selector(all: &[crate::ipc::SelectorView], kind: &'static str) -> Result
 /// `checkin_status`'s selector is used two ways, since T12's selector set
 /// has no separate action/status pair: it is clicked (performing the
 /// check-in action) and then read (producing [`RunResult::checkin_status_text`]).
-/// See `contracts/browser-driver/v1.md`.
+///
+/// `human_verification_timeout` bounds how long a detected CAPTCHA/OTP/MFA
+/// step (T15) is waited out before giving up as [`RunOutcome::AwaitingHuman`]
+/// rather than hanging forever; production callers should pass
+/// [`DEFAULT_HUMAN_VERIFICATION_TIMEOUT`]. See `contracts/browser-driver/v2.md`.
 pub async fn run_checkin<D: AutomationDriver>(
     conn: &Connection,
     driver: &mut D,
     account_id: i32,
+    human_verification_timeout: Duration,
 ) -> Result<RunResult, DriverError> {
     let account = accounts::get_account(conn, account_id)?.ok_or(DriverError::AccountNotFound)?;
 
@@ -132,6 +203,7 @@ pub async fn run_checkin<D: AutomationDriver>(
     let password_selector = find_selector(&all_selectors, "login_password")?;
     let submit_selector = find_selector(&all_selectors, "login_submit")?;
     let status_selector = find_selector(&all_selectors, "checkin_status")?;
+    let human_verification_selector = find_selector_opt(&all_selectors, HUMAN_VERIFICATION_KIND);
 
     let (username, secret) = accounts::get_account_credentials(conn, account_id)
         .map_err(DriverError::from)?;
@@ -142,11 +214,30 @@ pub async fn run_checkin<D: AutomationDriver>(
     // `secret` is never used again after this point and is dropped at the
     // end of this function's scope -- it is not cached or logged anywhere.
     driver.click(&submit_selector).await?;
+
+    if let Some(selector) = &human_verification_selector {
+        if human_verification_showing(driver, selector).await {
+            tracing::warn!(
+                site_id = account.site_id,
+                "human verification detected after login; pausing for the user to clear it"
+            );
+            let cleared = wait_for_human_verification_to_clear(driver, selector, human_verification_timeout).await;
+            if !cleared {
+                return Ok(RunResult {
+                    outcome: RunOutcome::AwaitingHuman,
+                    message: "paused for human verification (CAPTCHA/OTP/MFA); timed out waiting for it to clear"
+                        .to_string(),
+                    checkin_status_text: None,
+                });
+            }
+        }
+    }
+
     driver.click(&status_selector).await?;
     let checkin_status_text = driver.read_text(&status_selector).await?;
 
     Ok(RunResult {
-        succeeded: true,
+        outcome: RunOutcome::Succeeded,
         message: "login and check-in action completed".to_string(),
         checkin_status_text: Some(checkin_status_text),
     })
@@ -181,9 +272,11 @@ mod tests {
         let mut driver = FakeDriver::default();
         driver.texts.insert("#status".to_string(), "Checked in at 08:01".to_string());
 
-        let result = run_checkin(&conn, &mut driver, account_id).await.unwrap();
+        let result = run_checkin(&conn, &mut driver, account_id, Duration::from_secs(1))
+            .await
+            .unwrap();
 
-        assert!(result.succeeded);
+        assert_eq!(result.outcome, RunOutcome::Succeeded);
         assert_eq!(result.checkin_status_text.as_deref(), Some("Checked in at 08:01"));
         assert_eq!(
             driver.calls,
@@ -214,7 +307,9 @@ mod tests {
         let account = accounts::create_account(&conn, site.id, "Utama", "alice", "hunter2-correct").unwrap();
 
         let mut driver = FakeDriver::default();
-        let err = run_checkin(&conn, &mut driver, account.id).await.unwrap_err();
+        let err = run_checkin(&conn, &mut driver, account.id, Duration::from_secs(1))
+            .await
+            .unwrap_err();
 
         assert!(matches!(err, DriverError::NotAllowlisted));
         assert!(
@@ -240,7 +335,9 @@ mod tests {
         let account = accounts::create_account(&conn, site.id, "Utama", "alice", "hunter2-correct").unwrap();
 
         let mut driver = FakeDriver::default();
-        let err = run_checkin(&conn, &mut driver, account.id).await.unwrap_err();
+        let err = run_checkin(&conn, &mut driver, account.id, Duration::from_secs(1))
+            .await
+            .unwrap_err();
 
         assert!(matches!(err, DriverError::MissingSelector("checkin_status")));
     }
@@ -283,11 +380,160 @@ mod tests {
             .await
             .expect("should launch and connect to the installed browser");
 
-        let result = run_checkin(&conn, &mut driver, account.id)
+        let result = run_checkin(&conn, &mut driver, account.id, Duration::from_secs(1))
             .await
             .expect("the real-browser run should succeed");
 
-        assert!(result.succeeded);
+        assert_eq!(result.outcome, RunOutcome::Succeeded);
         assert_eq!(result.checkin_status_text.as_deref(), Some("done"));
+    }
+
+    /// Real end-to-end check (T15, AC-1/AC-2): a simulated CAPTCHA page that
+    /// clears itself after a short delay, the way a real one clears once the
+    /// user completes it in the (always-visible, T07) browser window.
+    #[tokio::test]
+    async fn pauses_then_resumes_for_a_real_simulated_verification_page() {
+        use crate::automation::{ChromiumoxideDriver, find_installed_browser};
+
+        if find_installed_browser().is_none() {
+            eprintln!("no installed Chrome/Edge found, skipping live browser test");
+            return;
+        }
+        let _guard = crate::automation::BROWSER_TEST_LOCK.lock().await;
+
+        const TEST_PAGE: &str = "data:text/html,\
+            <html><body>\
+            <input id=\"user\" />\
+            <input id=\"pass\" type=\"password\" />\
+            <button id=\"go\" onclick=\"document.getElementById('verify').textContent='Verifying...';\
+            setTimeout(function(){document.getElementById('verify').textContent='';\
+            document.getElementById('status').textContent='done';},300);\">Login</button>\
+            <span id=\"verify\"></span>\
+            <span id=\"status\">pending</span>\
+            </body></html>";
+
+        let conn = open_and_migrate(":memory:").unwrap();
+        let site = crate::sites::insert_site(&conn, "Test Page With Verification", TEST_PAGE).unwrap();
+        allowlist::set_allowlist_entry(&conn, site.id, true).unwrap();
+        for (kind, value) in [
+            ("login_username", "#user"),
+            ("login_password", "#pass"),
+            ("login_submit", "#go"),
+            ("checkin_status", "#status"),
+            (HUMAN_VERIFICATION_KIND, "#verify"),
+        ] {
+            selectors::save_selector(&conn, site.id, kind, value).unwrap();
+        }
+        let account = accounts::create_account(&conn, site.id, "Utama", "alice", "hunter2-correct").unwrap();
+
+        let mut driver = ChromiumoxideDriver::launch()
+            .await
+            .expect("should launch and connect to the installed browser");
+
+        let result = run_checkin(&conn, &mut driver, account.id, Duration::from_secs(5))
+            .await
+            .expect("the run should pause then resume once the simulated verification clears");
+
+        assert_eq!(result.outcome, RunOutcome::Succeeded);
+        assert_eq!(result.checkin_status_text.as_deref(), Some("done"));
+    }
+
+    /// A [`FakeDriver`] wrapper that reports one selector as showing
+    /// non-empty text for its first `remaining_showing_reads` reads, then
+    /// empty afterward -- simulating a user clearing a CAPTCHA/OTP step
+    /// partway through the wait.
+    struct ClearsAfterNReads {
+        inner: FakeDriver,
+        verify_selector: String,
+        remaining_showing_reads: u32,
+    }
+
+    #[async_trait::async_trait]
+    impl AutomationDriver for ClearsAfterNReads {
+        async fn navigate(&mut self, url: &str) -> Result<(), AutomationError> {
+            self.inner.navigate(url).await
+        }
+        async fn fill(&mut self, selector: &str, value: &str) -> Result<(), AutomationError> {
+            self.inner.fill(selector, value).await
+        }
+        async fn click(&mut self, selector: &str) -> Result<(), AutomationError> {
+            self.inner.click(selector).await
+        }
+        async fn read_text(&mut self, selector: &str) -> Result<String, AutomationError> {
+            if selector == self.verify_selector && self.remaining_showing_reads > 0 {
+                self.remaining_showing_reads -= 1;
+                return Ok("Verifying your identity...".to_string());
+            }
+            self.inner.read_text(selector).await
+        }
+        async fn current_url(&mut self) -> Result<String, AutomationError> {
+            self.inner.current_url().await
+        }
+    }
+
+    #[tokio::test]
+    async fn pauses_for_human_verification_and_resumes_once_it_clears() {
+        let conn = open_and_migrate(":memory:").unwrap();
+        let (site_id, account_id) = fully_configured_site(&conn);
+        selectors::save_selector(&conn, site_id, HUMAN_VERIFICATION_KIND, "#verify").unwrap();
+
+        let mut driver = ClearsAfterNReads {
+            inner: FakeDriver::default(),
+            verify_selector: "#verify".to_string(),
+            remaining_showing_reads: 2,
+        };
+        driver.inner.texts.insert("#status".to_string(), "Checked in at 08:01".to_string());
+
+        let result = run_checkin(&conn, &mut driver, account_id, Duration::from_secs(5))
+            .await
+            .unwrap();
+
+        assert_eq!(result.outcome, RunOutcome::Succeeded);
+        assert_eq!(result.checkin_status_text.as_deref(), Some("Checked in at 08:01"));
+        assert!(
+            !driver.inner.calls.iter().any(|c| c.contains("#verify")),
+            "the verification element itself should only ever be read, never clicked or filled \
+             (AC-3): {:?}",
+            driver.inner.calls
+        );
+    }
+
+    #[tokio::test]
+    async fn gives_up_as_awaiting_human_instead_of_hanging_or_silently_failing() {
+        let conn = open_and_migrate(":memory:").unwrap();
+        let (site_id, account_id) = fully_configured_site(&conn);
+        selectors::save_selector(&conn, site_id, HUMAN_VERIFICATION_KIND, "#verify").unwrap();
+
+        let mut driver = FakeDriver::default();
+        driver.texts.insert("#verify".to_string(), "Verifying...".to_string());
+
+        let result = run_checkin(&conn, &mut driver, account_id, Duration::from_millis(250))
+            .await
+            .unwrap();
+
+        assert_eq!(result.outcome, RunOutcome::AwaitingHuman);
+        assert_eq!(result.checkin_status_text, None);
+        assert!(
+            !driver.calls.iter().any(|c| c == "click:#status"),
+            "the check-in action should never run while verification is still showing: {:?}",
+            driver.calls
+        );
+    }
+
+    #[tokio::test]
+    async fn a_site_with_no_human_verification_selector_configured_skips_the_check() {
+        let conn = open_and_migrate(":memory:").unwrap();
+        let (_site_id, account_id) = fully_configured_site(&conn);
+        // fully_configured_site only saves the 4 required kinds -- no
+        // human_verification selector here.
+
+        let mut driver = FakeDriver::default();
+        driver.texts.insert("#status".to_string(), "Checked in at 08:01".to_string());
+
+        let result = run_checkin(&conn, &mut driver, account_id, Duration::from_millis(50))
+            .await
+            .unwrap();
+
+        assert_eq!(result.outcome, RunOutcome::Succeeded);
     }
 }
