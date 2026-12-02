@@ -65,6 +65,22 @@ pub struct RunView {
     pub trigger: String,
     pub status: String,
     pub verified: bool,
+    /// The run's own message/evidence (T16's `RunResult::message`, or a
+    /// setup/automation error's text) -- `None` only for rows a pre-T18
+    /// mock ever produced, never for a real one (T18).
+    pub detail: Option<String>,
+}
+
+/// Payload for the `run_progress` Tauri event (T18, AC-2): emitted once per
+/// [`crate::driver::RunPhase`] a triggered run moves through, so the
+/// frontend can show live status without polling anything. `phase` is
+/// [`crate::driver::phase_label`]'s string ("running", "checking", "paused",
+/// or "verified").
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "../../src/lib/bindings/")]
+pub struct RunProgressEvent {
+    pub account_id: i32,
+    pub phase: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
