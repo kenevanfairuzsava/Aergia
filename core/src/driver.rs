@@ -1,5 +1,5 @@
 //! Browser Automation Driver core (documented at
-//! `contracts/browser-driver/v4.md`): given an account, drives the
+//! `contracts/browser-driver/v5.md`): given an account, drives the
 //! installed browser (T07) through the login + check-in flow using that
 //! account's site's confirmed selectors (T12) and decrypted credentials
 //! (T10), after first checking the allowlist (T09). No UI or Tauri
@@ -20,6 +20,11 @@
 //! `checkin_status` element is read -- and judged with the same
 //! [`verify_checkin`] -- right before the check-in action, skipping it
 //! entirely if today's attendance is already showing.
+//!
+//! And reports its own progress (T18): [`run_checkin`] takes an `on_phase`
+//! callback, called with a [`RunPhase`] every time the run moves to a new
+//! coarse stage, so a caller (e.g. the manual/scheduled trigger in
+//! `crate::runs`) can show live status without polling anything.
 
 use std::time::Duration;
 
@@ -64,6 +69,36 @@ pub enum RunOutcome {
     /// cleared by `human_verification_timeout` (T15, AC-4): needs a
     /// person's attention, not silently failed.
     AwaitingHuman,
+}
+
+/// A coarse, user-facing stage of an in-progress run (T18, AC-2), reported
+/// via `run_checkin`'s `on_phase` callback as the run moves through it --
+/// separate from [`RunOutcome`], which is only known once the run ends.
+/// Not every run visits every phase (e.g. [`RunPhase::Paused`] only happens
+/// if a human-verification step is actually detected).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunPhase {
+    /// Logging in, or performing the check-in action itself.
+    Running,
+    /// Reading `checkin_status` before acting, to decide whether today's
+    /// attendance is already recorded (T17).
+    Checking,
+    /// Waiting on a detected human-verification step to clear (T15).
+    Paused,
+    /// The check-in action was taken and its result has been read and
+    /// judged by [`verify_checkin`] (T16) -- the run is about to return.
+    Verified,
+}
+
+/// The `on_phase` callback's string for `phase`, used for anything (e.g. a
+/// Tauri event payload) that needs `RunPhase` outside this crate.
+pub fn phase_label(phase: RunPhase) -> &'static str {
+    match phase {
+        RunPhase::Running => "running",
+        RunPhase::Checking => "checking",
+        RunPhase::Paused => "paused",
+        RunPhase::Verified => "verified",
+    }
 }
 
 /// The outcome of one check-in attempt. See [`RunOutcome`].
@@ -228,12 +263,48 @@ async fn wait_for_human_verification_to_clear<D: AutomationDriver>(
 /// step (T15) is waited out before giving up as [`RunOutcome::AwaitingHuman`]
 /// rather than hanging forever; production callers should pass
 /// [`DEFAULT_HUMAN_VERIFICATION_TIMEOUT`]. See `contracts/browser-driver/v2.md`.
-pub async fn run_checkin<D: AutomationDriver>(
+pub async fn run_checkin<D: AutomationDriver, F: FnMut(RunPhase) + Send>(
     conn: &Connection,
     driver: &mut D,
     account_id: i32,
     human_verification_timeout: Duration,
+    on_phase: F,
 ) -> Result<RunResult, DriverError> {
+    let setup = prepare_run(conn, account_id)?;
+    execute_run(driver, setup, human_verification_timeout, on_phase).await
+}
+
+/// Everything [`execute_run`] needs from the database, read once up front --
+/// an owned snapshot so the rest of the run (all of it `.await`s on
+/// `driver`, never on a `Connection` again) can be driven from an async
+/// context whose `Future` must itself be `Send` (e.g. a Tauri command,
+/// T18), without that `Future` ever holding a database connection -- or a
+/// borrow of one -- live across an `.await` point.
+///
+/// This matters because `rusqlite::Connection` is `Send` but not `Sync`, so
+/// `&Connection` is not `Send`, and (empirically verified against this
+/// `rustc`) an async fn's borrowed parameter counts against its generated
+/// `Future`'s `Send`-ness for the *whole* function, not just up to its last
+/// actual use -- so [`run_checkin`] itself (which takes `conn: &Connection`
+/// as a parameter spanning its one `.await`) can never be `Send`-safe to
+/// call from such a context, no matter where `conn` stops being read
+/// inside it. Splitting the `&Connection`-dependent setup into its own
+/// plain (non-`async`) function sidesteps the problem entirely: a sync
+/// function call has no generator/`Future` of its own for `Send` to be
+/// asked about.
+pub(crate) struct RunSetup {
+    site_id: i32,
+    site_base_url: String,
+    username_selector: String,
+    password_selector: String,
+    submit_selector: String,
+    status_selector: String,
+    human_verification_selector: Option<String>,
+    username: String,
+    secret: String,
+}
+
+pub(crate) fn prepare_run(conn: &Connection, account_id: i32) -> Result<RunSetup, DriverError> {
     let account = accounts::get_account(conn, account_id)?.ok_or(DriverError::AccountNotFound)?;
 
     allowlist::ensure_allowed(conn, account.site_id)?;
@@ -246,22 +317,49 @@ pub async fn run_checkin<D: AutomationDriver>(
     let status_selector = find_selector(&all_selectors, "checkin_status")?;
     let human_verification_selector = find_selector_opt(&all_selectors, HUMAN_VERIFICATION_KIND);
 
-    let (username, secret) = accounts::get_account_credentials(conn, account_id)
-        .map_err(DriverError::from)?;
+    let (username, secret) = accounts::get_account_credentials(conn, account_id).map_err(DriverError::from)?;
 
-    driver.navigate(&site.base_url).await?;
-    driver.fill(&username_selector, &username).await?;
-    driver.fill(&password_selector, &secret).await?;
-    // `secret` is never used again after this point and is dropped at the
-    // end of this function's scope -- it is not cached or logged anywhere.
-    driver.click(&submit_selector).await?;
+    Ok(RunSetup {
+        site_id: account.site_id,
+        site_base_url: site.base_url,
+        username_selector,
+        password_selector,
+        submit_selector,
+        status_selector,
+        human_verification_selector,
+        username,
+        secret,
+    })
+}
 
-    if let Some(selector) = &human_verification_selector {
+/// The `conn`-free, `.await`-heavy rest of a run: everything [`run_checkin`]
+/// does once setup (see [`prepare_run`]) has resolved. See [`run_checkin`]
+/// for what each step means; this only exists separately so callers whose
+/// own `Future` must be `Send` (T18's `crate::runs::run_workflow`) can call
+/// [`prepare_run`] and this directly instead, without ever letting a
+/// `Connection` borrow span an `.await`.
+pub(crate) async fn execute_run<D: AutomationDriver, F: FnMut(RunPhase) + Send>(
+    driver: &mut D,
+    setup: RunSetup,
+    human_verification_timeout: Duration,
+    mut on_phase: F,
+) -> Result<RunResult, DriverError> {
+    on_phase(RunPhase::Running);
+    driver.navigate(&setup.site_base_url).await?;
+    driver.fill(&setup.username_selector, &setup.username).await?;
+    driver.fill(&setup.password_selector, &setup.secret).await?;
+    // `setup.secret` is never used again after this point and is dropped at
+    // the end of this function's scope -- it is not cached or logged
+    // anywhere.
+    driver.click(&setup.submit_selector).await?;
+
+    if let Some(selector) = &setup.human_verification_selector {
         if human_verification_showing(driver, selector).await {
             tracing::warn!(
-                site_id = account.site_id,
+                site_id = setup.site_id,
                 "human verification detected after login; pausing for the user to clear it"
             );
+            on_phase(RunPhase::Paused);
             let cleared = wait_for_human_verification_to_clear(driver, selector, human_verification_timeout).await;
             if !cleared {
                 return Ok(RunResult {
@@ -271,6 +369,7 @@ pub async fn run_checkin<D: AutomationDriver>(
                     checkin_status_text: None,
                 });
             }
+            on_phase(RunPhase::Running);
         }
     }
 
@@ -279,7 +378,8 @@ pub async fn run_checkin<D: AutomationDriver>(
     // confirmation evidence for today. Reuses verify_checkin (T16) so
     // "evidence of completion" means the same thing whether read before or
     // after the check-in click, against the same selector.
-    let pre_check_status_text = driver.read_text(&status_selector).await?;
+    on_phase(RunPhase::Checking);
+    let pre_check_status_text = driver.read_text(&setup.status_selector).await?;
     if verify_checkin(&pre_check_status_text) {
         return Ok(RunResult {
             outcome: RunOutcome::SkippedDuplicate,
@@ -290,8 +390,10 @@ pub async fn run_checkin<D: AutomationDriver>(
         });
     }
 
-    driver.click(&status_selector).await?;
-    let checkin_status_text = driver.read_text(&status_selector).await?;
+    on_phase(RunPhase::Running);
+    driver.click(&setup.status_selector).await?;
+    let checkin_status_text = driver.read_text(&setup.status_selector).await?;
+    on_phase(RunPhase::Verified);
 
     if verify_checkin(&checkin_status_text) {
         Ok(RunResult {
@@ -347,7 +449,7 @@ mod tests {
             clicked: false,
         };
 
-        let result = run_checkin(&conn, &mut driver, account_id, Duration::from_secs(1))
+        let result = run_checkin(&conn, &mut driver, account_id, Duration::from_secs(1), |_phase| {})
             .await
             .unwrap();
 
@@ -362,6 +464,37 @@ mod tests {
                 "click:#submit",
                 "click:#status",
             ]
+        );
+    }
+
+    /// T18, AC-2: a normal run (no human verification needed) reports
+    /// Running (login) -> Checking (T17's pre-check) -> Running (the
+    /// check-in click) -> Verified (T16's post-click judgement), in order.
+    /// Paused never fires since this site has no `human_verification`
+    /// selector configured.
+    #[tokio::test]
+    async fn reports_running_checking_and_verified_phases_for_a_normal_run() {
+        let conn = open_and_migrate(":memory:").unwrap();
+        let (_site_id, account_id) = fully_configured_site(&conn);
+        let mut driver = RecordsStatusOnClick {
+            inner: FakeDriver::default(),
+            status_selector: "#status".to_string(),
+            confirmation_text: "Checked in at 08:01".to_string(),
+            clicked: false,
+        };
+
+        let phases = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let phases_clone = phases.clone();
+        let result = run_checkin(&conn, &mut driver, account_id, Duration::from_secs(1), move |phase| {
+            phases_clone.lock().unwrap().push(phase);
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(result.outcome, RunOutcome::Succeeded);
+        assert_eq!(
+            *phases.lock().unwrap(),
+            vec![RunPhase::Running, RunPhase::Checking, RunPhase::Running, RunPhase::Verified]
         );
     }
 
@@ -382,7 +515,7 @@ mod tests {
         let account = accounts::create_account(&conn, site.id, "Utama", "alice", "hunter2-correct").unwrap();
 
         let mut driver = FakeDriver::default();
-        let err = run_checkin(&conn, &mut driver, account.id, Duration::from_secs(1))
+        let err = run_checkin(&conn, &mut driver, account.id, Duration::from_secs(1), |_phase| {})
             .await
             .unwrap_err();
 
@@ -410,7 +543,7 @@ mod tests {
         let account = accounts::create_account(&conn, site.id, "Utama", "alice", "hunter2-correct").unwrap();
 
         let mut driver = FakeDriver::default();
-        let err = run_checkin(&conn, &mut driver, account.id, Duration::from_secs(1))
+        let err = run_checkin(&conn, &mut driver, account.id, Duration::from_secs(1), |_phase| {})
             .await
             .unwrap_err();
 
@@ -462,7 +595,7 @@ mod tests {
             .await
             .expect("should launch and connect to the installed browser");
 
-        let result = run_checkin(&conn, &mut driver, account.id, Duration::from_secs(1))
+        let result = run_checkin(&conn, &mut driver, account.id, Duration::from_secs(1), |_phase| {})
             .await
             .expect("the real-browser run should succeed");
 
@@ -517,7 +650,7 @@ mod tests {
             .await
             .expect("should launch and connect to the installed browser");
 
-        let result = run_checkin(&conn, &mut driver, account.id, Duration::from_secs(5))
+        let result = run_checkin(&conn, &mut driver, account.id, Duration::from_secs(5), |_phase| {})
             .await
             .expect("the run should pause then resume once the simulated verification clears");
 
@@ -620,9 +753,13 @@ mod tests {
             clicked: false,
         };
 
-        let result = run_checkin(&conn, &mut driver, account_id, Duration::from_secs(5))
-            .await
-            .unwrap();
+        let phases = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let phases_clone = phases.clone();
+        let result = run_checkin(&conn, &mut driver, account_id, Duration::from_secs(5), move |phase| {
+            phases_clone.lock().unwrap().push(phase);
+        })
+        .await
+        .unwrap();
 
         assert_eq!(result.outcome, RunOutcome::Succeeded);
         assert_eq!(result.checkin_status_text.as_deref(), Some("Checked in at 08:01"));
@@ -631,6 +768,10 @@ mod tests {
             "the verification element itself should only ever be read, never clicked or filled \
              (AC-3): {:?}",
             driver.inner.inner.calls
+        );
+        assert!(
+            phases.lock().unwrap().contains(&RunPhase::Paused),
+            "T18, AC-2: a detected human-verification step should report RunPhase::Paused"
         );
     }
 
@@ -643,7 +784,7 @@ mod tests {
         let mut driver = FakeDriver::default();
         driver.texts.insert("#verify".to_string(), "Verifying...".to_string());
 
-        let result = run_checkin(&conn, &mut driver, account_id, Duration::from_millis(250))
+        let result = run_checkin(&conn, &mut driver, account_id, Duration::from_millis(250), |_phase| {})
             .await
             .unwrap();
 
@@ -670,7 +811,7 @@ mod tests {
             clicked: false,
         };
 
-        let result = run_checkin(&conn, &mut driver, account_id, Duration::from_millis(50))
+        let result = run_checkin(&conn, &mut driver, account_id, Duration::from_millis(50), |_phase| {})
             .await
             .unwrap();
 
@@ -695,7 +836,7 @@ mod tests {
         // anything (AC-2).
         let mut driver = FakeDriver::default();
 
-        let result = run_checkin(&conn, &mut driver, account_id, Duration::from_millis(50))
+        let result = run_checkin(&conn, &mut driver, account_id, Duration::from_millis(50), |_phase| {})
             .await
             .unwrap();
 
@@ -718,7 +859,7 @@ mod tests {
         let mut driver = FakeDriver::default();
         driver.texts.insert("#status".to_string(), "Checked in at 07:45".to_string());
 
-        let result = run_checkin(&conn, &mut driver, account_id, Duration::from_secs(1))
+        let result = run_checkin(&conn, &mut driver, account_id, Duration::from_secs(1), |_phase| {})
             .await
             .unwrap();
 
@@ -756,7 +897,7 @@ mod tests {
             clicked: false,
         };
 
-        let result = run_checkin(&conn, &mut driver, account_id, Duration::from_secs(1))
+        let result = run_checkin(&conn, &mut driver, account_id, Duration::from_secs(1), |_phase| {})
             .await
             .unwrap();
 

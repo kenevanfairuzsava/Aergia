@@ -1,20 +1,21 @@
 //! Tauri command stubs for the IPC contract in `contracts/ipc/v1.md`.
 //!
 //! Every command validates its input via `aergia_core::ipc` before touching
-//! its store. Sites and the allowlist are persisted in the real SQLite
-//! database (T02/T08/T09); schedules/runs are still an in-memory mock,
-//! pending the tasks that wire up their persistence.
+//! its store. Sites, the allowlist, and runs are persisted in the real
+//! SQLite database (T02/T08/T09/T18); schedules are still an in-memory
+//! mock, pending T19 (Scheduled Workflow Trigger).
 
 use std::sync::Mutex;
 
 use aergia_core::automation::ChromiumoxideDriver;
 use aergia_core::ipc::{
-    validate_add_site, validate_configure_login_workflow, validate_create_account,
+    validate_add_site, validate_account_id, validate_configure_login_workflow, validate_create_account,
     validate_create_schedule, validate_set_allowlist_entry, AccountSummary, AddSiteInput,
     AllowlistEntryView, ConfigureLoginWorkflowInput, CreateAccountInput, CreateScheduleInput,
-    LoginConfigView, LoginReadinessView, RunView, ScheduleView, SelectorView,
+    LoginConfigView, LoginReadinessView, RunProgressEvent, RunView, ScheduleView, SelectorView,
     SetAllowlistEntryInput, SiteSummary,
 };
+use tauri::Emitter;
 
 /// The app's real SQLite connection (migrated at startup), managed as Tauri
 /// state. Guarded by a `Mutex` since `rusqlite::Connection` is `!Sync`.
@@ -29,7 +30,6 @@ pub struct PickerSession(pub tokio::sync::Mutex<Option<(i32, ChromiumoxideDriver
 #[derive(Default)]
 pub struct MockStore {
     pub schedules: Mutex<Vec<ScheduleView>>,
-    pub runs: Mutex<Vec<RunView>>,
 }
 
 impl MockStore {
@@ -42,13 +42,6 @@ impl MockStore {
                 timezone: "Asia/Jakarta".into(),
                 days_of_week: "mon,tue,wed,thu,fri".into(),
                 enabled: true,
-            }]),
-            runs: Mutex::new(vec![RunView {
-                id: 1,
-                account_id: 1,
-                trigger: "manual".into(),
-                status: "succeeded".into(),
-                verified: true,
             }]),
         }
     }
@@ -237,32 +230,53 @@ pub fn create_schedule(
     Ok(schedule)
 }
 
+/// Runs a configured account's full check-in workflow now (T18): opens a
+/// dedicated database connection and a fresh (visible, T07) browser for
+/// just this run, drives `aergia_core::runs::run_workflow`, and emits a
+/// `run_progress` event per [`aergia_core::driver::RunPhase`] so the
+/// frontend can show live status (AC-2) without polling. A setup or
+/// automation failure is still returned as `Ok(RunView)` with
+/// `status: "failed"` (AC-4) -- `Err` here is reserved for this command's
+/// own plumbing (opening the database, launching the browser).
 #[tauri::command]
-#[tracing::instrument(skip(store))]
-pub fn trigger_run(account_id: i32, store: tauri::State<MockStore>) -> Result<RunView, String> {
-    aergia_core::ipc::validate_account_id(account_id)?;
-    let mut runs = store.runs.lock().unwrap();
-    let next_id = runs.iter().map(|r| r.id).max().unwrap_or(0) + 1;
-    let run = RunView {
-        id: next_id,
+#[tracing::instrument(skip(app))]
+pub async fn trigger_run(account_id: i32, app: tauri::AppHandle) -> Result<RunView, String> {
+    validate_account_id(account_id)?;
+
+    let db_path = aergia_core::db::default_db_path().map_err(|e| e.to_string())?;
+    let conn = aergia_core::db::open_and_migrate(db_path.to_str().ok_or("database path is not valid UTF-8")?)
+        .map_err(|e| e.to_string())?;
+
+    let mut driver = ChromiumoxideDriver::launch().await.map_err(|e| e.to_string())?;
+
+    let (_conn, run) = aergia_core::runs::run_workflow(
+        conn,
+        &mut driver,
         account_id,
-        trigger: "manual".into(),
-        status: "pending".into(),
-        verified: false,
-    };
-    runs.push(run.clone());
+        "manual",
+        aergia_core::driver::DEFAULT_HUMAN_VERIFICATION_TIMEOUT,
+        move |phase| {
+            let _ = app.emit(
+                "run_progress",
+                RunProgressEvent {
+                    account_id,
+                    phase: aergia_core::driver::phase_label(phase).to_string(),
+                },
+            );
+        },
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+
     Ok(run)
 }
 
 #[tauri::command]
-#[tracing::instrument(skip(store))]
-pub fn list_run_history(account_id: i32, store: tauri::State<MockStore>) -> Vec<RunView> {
-    store
-        .runs
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|r| r.account_id == account_id)
-        .cloned()
-        .collect()
+#[tracing::instrument]
+pub fn list_run_history(account_id: i32) -> Result<Vec<RunView>, String> {
+    validate_account_id(account_id)?;
+    let db_path = aergia_core::db::default_db_path().map_err(|e| e.to_string())?;
+    let conn = aergia_core::db::open_and_migrate(db_path.to_str().ok_or("database path is not valid UTF-8")?)
+        .map_err(|e| e.to_string())?;
+    aergia_core::runs::list_run_history(&conn, account_id).map_err(|e| e.to_string())
 }

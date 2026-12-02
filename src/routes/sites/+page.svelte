@@ -1,5 +1,6 @@
 <script lang="ts">
   import { invoke } from "@tauri-apps/api/core";
+  import { listen } from "@tauri-apps/api/event";
   import type { SiteSummary } from "$lib/bindings/SiteSummary";
   import type { AddSiteInput } from "$lib/bindings/AddSiteInput";
   import type { AllowlistEntryView } from "$lib/bindings/AllowlistEntryView";
@@ -10,6 +11,8 @@
   import type { LoginConfigView } from "$lib/bindings/LoginConfigView";
   import type { ConfigureLoginWorkflowInput } from "$lib/bindings/ConfigureLoginWorkflowInput";
   import type { LoginReadinessView } from "$lib/bindings/LoginReadinessView";
+  import type { RunView } from "$lib/bindings/RunView";
+  import type { RunProgressEvent } from "$lib/bindings/RunProgressEvent";
 
   // Proves the IPC contract (contracts/ipc/v1.md) end to end: calls the
   // mock-backed `list_sites`/`add_site` commands and renders their JSON.
@@ -44,6 +47,14 @@
   let loginReadinessBySite = $state<Record<number, LoginReadinessView | null>>({});
   let selectedLoginAccount = $state<Record<number, string>>({});
   let loginConfigError = $state<Record<number, string>>({});
+
+  // Manual workflow trigger (T18). Keyed by account_id, since that's what
+  // `run_progress` events (and `trigger_run`/`list_run_history`) key on,
+  // not site_id -- a site's current account comes from its login config.
+  let runPhaseByAccount = $state<Record<number, string | null>>({});
+  let runInFlightByAccount = $state<Record<number, boolean>>({});
+  let lastRunByAccount = $state<Record<number, RunView | null>>({});
+  let runErrorByAccount = $state<Record<number, string>>({});
 
   async function loadSites() {
     sites = await invoke<SiteSummary[]>("list_sites");
@@ -122,6 +133,25 @@
     }
   }
 
+  async function loadLastRun(accountId: number) {
+    const history = await invoke<RunView[]>("list_run_history", { accountId });
+    lastRunByAccount[accountId] = history[0] ?? null;
+  }
+
+  async function triggerRun(accountId: number) {
+    runErrorByAccount[accountId] = "";
+    runInFlightByAccount[accountId] = true;
+    runPhaseByAccount[accountId] = null;
+    try {
+      lastRunByAccount[accountId] = await invoke<RunView>("trigger_run", { accountId });
+    } catch (err) {
+      runErrorByAccount[accountId] = String(err);
+    } finally {
+      runInFlightByAccount[accountId] = false;
+      runPhaseByAccount[accountId] = null;
+    }
+  }
+
   function isAllowed(siteId: number): boolean {
     return allowlist.find((e) => e.site_id === siteId)?.enabled ?? false;
   }
@@ -144,6 +174,7 @@
       await loadAccounts(site.id);
       await loadSelectors(site.id);
       await loadLoginConfig(site.id);
+      if (loginConfigBySite[site.id]) await loadLastRun(loginConfigBySite[site.id]!.account_id);
     } catch (err) {
       addSiteError = String(err);
     }
@@ -174,10 +205,16 @@
     for (const site of sites) {
       loadAccounts(site.id);
       loadSelectors(site.id);
-      loadLoginConfig(site.id);
+      loadLoginConfig(site.id).then(() => {
+        if (loginConfigBySite[site.id]) loadLastRun(loginConfigBySite[site.id]!.account_id);
+      });
     }
   });
   loadAllowlist();
+
+  listen<RunProgressEvent>("run_progress", (event) => {
+    runPhaseByAccount[event.payload.account_id] = event.payload.phase;
+  });
 </script>
 
 <h1>Sites</h1>
@@ -275,6 +312,34 @@
           </p>
         {/if}
       </div>
+
+      {#if loginConfigBySite[site.id]}
+        {@const accountId = loginConfigBySite[site.id]!.account_id}
+        <div class="run">
+          <div class="run-header">
+            <span>Run</span>
+            <button
+              type="button"
+              disabled={!loginReadinessBySite[site.id]?.ready || runInFlightByAccount[accountId]}
+              onclick={() => triggerRun(accountId)}
+            >
+              {runInFlightByAccount[accountId] ? "Running…" : "Run now"}
+            </button>
+          </div>
+          {#if runInFlightByAccount[accountId] && runPhaseByAccount[accountId]}
+            <p class="run-phase">Status: {runPhaseByAccount[accountId]}</p>
+          {/if}
+          {#if runErrorByAccount[accountId]}
+            <p class="error">{runErrorByAccount[accountId]}</p>
+          {/if}
+          {#if lastRunByAccount[accountId]}
+            {@const run = lastRunByAccount[accountId]!}
+            <p class="run-result" class:run-skipped={run.status === "skipped_duplicate"}>
+              Last run: {run.status}{run.detail ? ` — ${run.detail}` : ""}
+            </p>
+          {/if}
+        </div>
+      {/if}
     </li>
   {/each}
 </ul>
@@ -385,6 +450,30 @@
 
   .login-config-row select {
     flex: 1;
+  }
+
+  .run {
+    margin-top: var(--space-2);
+    padding-top: var(--space-2);
+    border-top: 1px solid var(--color-border);
+  }
+
+  .run-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-weight: 500;
+  }
+
+  .run-phase,
+  .run-result {
+    margin: var(--space-1) 0 0;
+    font-size: 0.9em;
+    color: var(--color-text-muted);
+  }
+
+  .run-skipped {
+    color: var(--color-text);
   }
 
   .add-site,
