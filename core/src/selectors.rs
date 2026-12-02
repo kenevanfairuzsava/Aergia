@@ -1,16 +1,29 @@
 //! Confirmed selector persistence against T02's `selectors` table.
 //!
 //! The exact `kind` tags are fixed here (see [`SELECTOR_KINDS`]) so this
-//! task, T13 (browser driver), T16 (post-run verification), and T17
-//! (pre-run duplicate check) all agree on the same strings -- see
-//! `contracts/selectors/v1.md`.
+//! task, T13 (browser driver), T15 (human verification pause), T16
+//! (post-run verification), and T17 (pre-run duplicate check) all agree on
+//! the same strings -- see `contracts/selectors/v1.md` and
+//! `contracts/selectors/v2.md`.
 
 use rusqlite::{Connection, params};
 
 use crate::ipc::SelectorView;
 
+/// The element T15's driver checks for a human-verification step (CAPTCHA,
+/// OTP, MFA): unlike the other kinds, it's optional -- most sites never
+/// show one, so a site with no `human_verification` selector saved simply
+/// skips the check, per `contracts/selectors/v2.md`.
+pub const HUMAN_VERIFICATION_KIND: &str = "human_verification";
+
 /// Every selector kind T12's picker UI collects, in display order.
-pub const SELECTOR_KINDS: &[&str] = &["login_username", "login_password", "login_submit", "checkin_status"];
+pub const SELECTOR_KINDS: &[&str] = &[
+    "login_username",
+    "login_password",
+    "login_submit",
+    "checkin_status",
+    HUMAN_VERIFICATION_KIND,
+];
 
 #[derive(Debug)]
 pub enum SelectorsError {

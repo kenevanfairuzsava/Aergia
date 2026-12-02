@@ -27,7 +27,13 @@
 
   // Fixed kind tags, per contracts/selectors/v1.md -- T12's Confirm Page
   // Selectors tool. Keyed by site_id, then kind.
-  const SELECTOR_KINDS = ["login_username", "login_password", "login_submit", "checkin_status"] as const;
+  const SELECTOR_KINDS = [
+    "login_username",
+    "login_password",
+    "login_submit",
+    "checkin_status",
+    "human_verification",
+  ] as const;
   let selectorValues = $state<Record<number, Record<string, string>>>({});
   let selectorPickerOpenFor = $state<number | null>(null);
   let selectorError = $state<Record<number, string>>({});
