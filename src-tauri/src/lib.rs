@@ -2,7 +2,7 @@ mod commands;
 
 use std::sync::Mutex;
 
-use commands::{AppDb, MockStore, PickerSession};
+use commands::{AppDb, PickerSession};
 
 // Learn more about Tauri commands at https://tauri.app/develop/calling-rust/
 #[tauri::command]
@@ -30,8 +30,22 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .manage(AppDb(Mutex::new(db_connection)))
-        .manage(MockStore::seeded())
         .manage(PickerSession::default())
+        .setup(|app| {
+            // T19: a single background task wakes periodically and checks
+            // every enabled schedule, firing or reporting a miss for each
+            // one whose time has come -- see
+            // commands::run_scheduler_tick and contracts/scheduler/v1.md.
+            let app_handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                let mut already_reported_missed = std::collections::HashSet::new();
+                loop {
+                    commands::run_scheduler_tick(&app_handle, &mut already_reported_missed).await;
+                    tokio::time::sleep(aergia_core::scheduler::TICK_INTERVAL).await;
+                }
+            });
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             greet,
             commands::list_sites,

@@ -1,25 +1,23 @@
 //! Tauri command stubs for the IPC contract in `contracts/ipc/v1.md`.
 //!
 //! Every command validates its input via `aergia_core::ipc` before touching
-//! its store. Sites, the allowlist, and runs are persisted in the real
-//! SQLite database (T02/T08/T09/T18); schedules are still an in-memory
-//! mock, pending T19 (Scheduled Workflow Trigger).
-
-use std::sync::Mutex;
+//! its store. Sites, the allowlist, runs, and schedules are all persisted
+//! in the real SQLite database now (T02/T08/T09/T18/T19) -- nothing left
+//! in an in-memory mock.
 
 use aergia_core::automation::ChromiumoxideDriver;
 use aergia_core::ipc::{
     validate_add_site, validate_account_id, validate_configure_login_workflow, validate_create_account,
     validate_create_schedule, validate_set_allowlist_entry, AccountSummary, AddSiteInput,
     AllowlistEntryView, ConfigureLoginWorkflowInput, CreateAccountInput, CreateScheduleInput,
-    LoginConfigView, LoginReadinessView, RunProgressEvent, RunView, ScheduleView, SelectorView,
-    SetAllowlistEntryInput, SiteSummary,
+    LoginConfigView, LoginReadinessView, RunProgressEvent, RunView, ScheduleMissedEvent, ScheduleView,
+    SelectorView, SetAllowlistEntryInput, SiteSummary,
 };
 use tauri::Emitter;
 
 /// The app's real SQLite connection (migrated at startup), managed as Tauri
 /// state. Guarded by a `Mutex` since `rusqlite::Connection` is `!Sync`.
-pub struct AppDb(pub Mutex<rusqlite::Connection>);
+pub struct AppDb(pub std::sync::Mutex<rusqlite::Connection>);
 
 /// The one currently open selector-picker session (T12), if any: which site
 /// it's for and the browser driver driving it. An async `Mutex` because
@@ -27,24 +25,16 @@ pub struct AppDb(pub Mutex<rusqlite::Connection>);
 #[derive(Default)]
 pub struct PickerSession(pub tokio::sync::Mutex<Option<(i32, ChromiumoxideDriver)>>);
 
-#[derive(Default)]
-pub struct MockStore {
-    pub schedules: Mutex<Vec<ScheduleView>>,
-}
-
-impl MockStore {
-    pub fn seeded() -> Self {
-        Self {
-            schedules: Mutex::new(vec![ScheduleView {
-                id: 1,
-                account_id: 1,
-                time_of_day: "08:00".into(),
-                timezone: "Asia/Jakarta".into(),
-                days_of_week: "mon,tue,wed,thu,fri".into(),
-                enabled: true,
-            }]),
-        }
-    }
+/// Opens a connection dedicated to one command invocation (or one
+/// scheduler tick, T19) rather than share `AppDb`'s: several of these
+/// (`trigger_run`, the scheduler) can run for minutes if a run pauses for
+/// human verification, and holding `AppDb`'s `std::sync::Mutex` for that
+/// whole span would block every other command needing the database
+/// meanwhile (T18's `contracts/runs/v1.md` explains this in full).
+fn open_dedicated_connection() -> Result<rusqlite::Connection, String> {
+    let db_path = aergia_core::db::default_db_path().map_err(|e| e.to_string())?;
+    aergia_core::db::open_and_migrate(db_path.to_str().ok_or("database path is not valid UTF-8")?)
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -197,37 +187,20 @@ pub fn set_allowlist_entry(
 }
 
 #[tauri::command]
-#[tracing::instrument(skip(store))]
-pub fn list_schedules(account_id: i32, store: tauri::State<MockStore>) -> Vec<ScheduleView> {
-    store
-        .schedules
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|s| s.account_id == account_id)
-        .cloned()
-        .collect()
+#[tracing::instrument(skip(db))]
+pub fn list_schedules(account_id: i32, db: tauri::State<AppDb>) -> Result<Vec<ScheduleView>, String> {
+    validate_account_id(account_id)?;
+    let conn = db.0.lock().unwrap();
+    aergia_core::schedules::list_schedules(&conn, account_id).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-#[tracing::instrument(skip(store))]
-pub fn create_schedule(
-    input: CreateScheduleInput,
-    store: tauri::State<MockStore>,
-) -> Result<ScheduleView, String> {
+#[tracing::instrument(skip(db))]
+pub fn create_schedule(input: CreateScheduleInput, db: tauri::State<AppDb>) -> Result<ScheduleView, String> {
     validate_create_schedule(&input)?;
-    let mut schedules = store.schedules.lock().unwrap();
-    let next_id = schedules.iter().map(|s| s.id).max().unwrap_or(0) + 1;
-    let schedule = ScheduleView {
-        id: next_id,
-        account_id: input.account_id,
-        time_of_day: input.time_of_day,
-        timezone: input.timezone,
-        days_of_week: input.days_of_week,
-        enabled: true,
-    };
-    schedules.push(schedule.clone());
-    Ok(schedule)
+    let conn = db.0.lock().unwrap();
+    aergia_core::schedules::create_schedule(&conn, input.account_id, &input.time_of_day, &input.timezone, &input.days_of_week)
+        .map_err(|e| e.to_string())
 }
 
 /// Runs a configured account's full check-in workflow now (T18): opens a
@@ -243,10 +216,7 @@ pub fn create_schedule(
 pub async fn trigger_run(account_id: i32, app: tauri::AppHandle) -> Result<RunView, String> {
     validate_account_id(account_id)?;
 
-    let db_path = aergia_core::db::default_db_path().map_err(|e| e.to_string())?;
-    let conn = aergia_core::db::open_and_migrate(db_path.to_str().ok_or("database path is not valid UTF-8")?)
-        .map_err(|e| e.to_string())?;
-
+    let conn = open_dedicated_connection()?;
     let mut driver = ChromiumoxideDriver::launch().await.map_err(|e| e.to_string())?;
 
     let (_conn, run) = aergia_core::runs::run_workflow(
@@ -275,8 +245,103 @@ pub async fn trigger_run(account_id: i32, app: tauri::AppHandle) -> Result<RunVi
 #[tracing::instrument]
 pub fn list_run_history(account_id: i32) -> Result<Vec<RunView>, String> {
     validate_account_id(account_id)?;
-    let db_path = aergia_core::db::default_db_path().map_err(|e| e.to_string())?;
-    let conn = aergia_core::db::open_and_migrate(db_path.to_str().ok_or("database path is not valid UTF-8")?)
-        .map_err(|e| e.to_string())?;
+    let conn = open_dedicated_connection()?;
     aergia_core::runs::list_run_history(&conn, account_id).map_err(|e| e.to_string())
+}
+
+/// One scheduler tick (T19): checks every enabled schedule and either
+/// fires it (reusing `trigger_run`'s same `run_workflow`, with
+/// `trigger: "scheduled"`) or reports a miss, via `run_progress` /
+/// `schedule_missed` events the frontend already listens for -- nothing
+/// here is a `#[tauri::command]`; `lib.rs`'s `run()` spawns a single loop
+/// that calls this once per [`aergia_core::scheduler::TICK_INTERVAL`].
+///
+/// `already_reported_missed` is this loop's own state (not persisted):
+/// it's keyed by `(account_id, date)` so a miss is reported once per
+/// account per day rather than every tick for as long as it stays missed.
+pub async fn run_scheduler_tick(
+    app: &tauri::AppHandle,
+    already_reported_missed: &mut std::collections::HashSet<(i32, chrono::NaiveDate)>,
+) {
+    let mut conn = match open_dedicated_connection() {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::error!("scheduler tick: failed to open the database: {e}");
+            return;
+        }
+    };
+
+    let schedules = match aergia_core::schedules::list_enabled_schedules(&conn) {
+        Ok(s) => s,
+        Err(e) => {
+            tracing::error!("scheduler tick: failed to list schedules: {e}");
+            return;
+        }
+    };
+
+    let now = chrono::Utc::now();
+    for schedule in schedules {
+        let last_run = match aergia_core::runs::last_scheduled_run_started_at(&conn, schedule.account_id) {
+            Ok(l) => l,
+            Err(e) => {
+                tracing::error!(account_id = schedule.account_id, "scheduler tick: failed to read run history: {e}");
+                continue;
+            }
+        };
+        let decision = match aergia_core::scheduler::decide(&schedule, now, last_run) {
+            Ok(d) => d,
+            Err(e) => {
+                tracing::error!(schedule_id = schedule.id, "scheduler tick: {e}");
+                continue;
+            }
+        };
+
+        match decision {
+            aergia_core::scheduler::ScheduleDecision::Wait => {}
+            aergia_core::scheduler::ScheduleDecision::Missed => {
+                if already_reported_missed.insert((schedule.account_id, now.date_naive())) {
+                    tracing::warn!(
+                        account_id = schedule.account_id,
+                        "scheduled run missed -- the app wasn't running through its fire time"
+                    );
+                    let _ = app.emit("schedule_missed", ScheduleMissedEvent { account_id: schedule.account_id });
+                }
+            }
+            aergia_core::scheduler::ScheduleDecision::Fire => {
+                let account_id = schedule.account_id;
+                let mut driver = match ChromiumoxideDriver::launch().await {
+                    Ok(d) => d,
+                    Err(e) => {
+                        tracing::error!(account_id, "scheduler tick: failed to launch browser: {e}");
+                        continue;
+                    }
+                };
+                let app_for_events = app.clone();
+                match aergia_core::runs::run_workflow(
+                    conn,
+                    &mut driver,
+                    account_id,
+                    "scheduled",
+                    aergia_core::driver::DEFAULT_HUMAN_VERIFICATION_TIMEOUT,
+                    move |phase| {
+                        let _ = app_for_events.emit(
+                            "run_progress",
+                            RunProgressEvent { account_id, phase: aergia_core::driver::phase_label(phase).to_string() },
+                        );
+                    },
+                )
+                .await
+                {
+                    Ok((returned_conn, _run)) => conn = returned_conn,
+                    Err(e) => {
+                        // `conn` was consumed by this call and isn't given
+                        // back on this path -- this tick ends early; the
+                        // next one reopens a connection from scratch.
+                        tracing::error!(account_id, "scheduler tick: run_workflow bookkeeping failed: {e}");
+                        return;
+                    }
+                }
+            }
+        }
+    }
 }

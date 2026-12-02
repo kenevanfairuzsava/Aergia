@@ -37,7 +37,7 @@ pub struct SetAllowlistEntryInput {
     pub enabled: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[ts(export, export_to = "../../src/lib/bindings/")]
 pub struct ScheduleView {
     pub id: i32,
@@ -81,6 +81,18 @@ pub struct RunView {
 pub struct RunProgressEvent {
     pub account_id: i32,
     pub phase: String,
+}
+
+/// Payload for the `schedule_missed` Tauri event (T19, AC-4): emitted once
+/// per account per calendar day when the background scheduler finds a
+/// schedule whose fire time passed (by more than
+/// `crate::scheduler::MISSED_GRACE`) with no run recorded for it -- the app
+/// almost certainly wasn't running through it. Never emitted to silently
+/// skip a miss, and the miss is never fired late either.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "../../src/lib/bindings/")]
+pub struct ScheduleMissedEvent {
+    pub account_id: i32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
