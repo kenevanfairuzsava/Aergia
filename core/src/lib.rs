@@ -6,6 +6,7 @@ pub mod allowlist;
 pub mod automation;
 pub mod credential;
 pub mod db;
+pub mod driver;
 pub mod ipc;
 pub mod logging;
 pub mod selectors;
