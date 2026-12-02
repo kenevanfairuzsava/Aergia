@@ -11,6 +11,8 @@ pub mod ipc;
 pub mod logging;
 pub mod login_config;
 pub mod runs;
+pub mod scheduler;
+pub mod schedules;
 pub mod selectors;
 pub mod sites;
 

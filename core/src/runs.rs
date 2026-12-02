@@ -5,7 +5,8 @@
 
 use std::time::Duration;
 
-use rusqlite::{params, Connection, Row};
+use chrono::{DateTime, Utc};
+use rusqlite::{params, Connection, OptionalExtension, Row};
 
 use crate::automation::AutomationDriver;
 use crate::driver::{self, RunOutcome, RunPhase};
@@ -95,6 +96,23 @@ pub fn list_run_history(conn: &Connection, account_id: i32) -> Result<Vec<RunVie
     )?;
     let rows = stmt.query_map(params![account_id], row_to_run_view)?;
     rows.collect::<Result<Vec<_>, _>>().map_err(RunsError::from)
+}
+
+/// The `started_at` of the most recent `'scheduled'`-trigger run recorded
+/// for `account_id`, if any -- what `crate::scheduler::decide` (T19) uses
+/// to tell "already ran today" apart from "due, or missed." `started_at`
+/// is stored as `strftime('%Y-%m-%dT%H:%M:%fZ', 'now')` text (T02's
+/// schema default); parsed with the matching RFC 3339 format.
+pub fn last_scheduled_run_started_at(conn: &Connection, account_id: i32) -> Result<Option<DateTime<Utc>>, RunsError> {
+    let text: Option<String> = conn
+        .query_row(
+            "SELECT started_at FROM runs WHERE account_id = ?1 AND trigger = 'scheduled'
+             ORDER BY started_at DESC LIMIT 1",
+            params![account_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(text.and_then(|t| DateTime::parse_from_rfc3339(&t).ok().map(|dt| dt.with_timezone(&Utc))))
 }
 
 /// The state machine shared by the manual (T18) and scheduled (T19)
