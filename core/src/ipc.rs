@@ -108,6 +108,32 @@ impl std::fmt::Debug for CreateAccountInput {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "../../src/lib/bindings/")]
+pub struct LoginConfigView {
+    pub site_id: i32,
+    pub account_id: i32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "../../src/lib/bindings/")]
+pub struct ConfigureLoginWorkflowInput {
+    pub site_id: i32,
+    pub account_id: i32,
+}
+
+/// Whether a site's login is ready to run (AC-3 of T11): a configured
+/// account that still exists, and every login-related selector (T12)
+/// confirmed. `missing` lists each unmet reason in plain language, for the
+/// frontend to show as-is.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "../../src/lib/bindings/")]
+pub struct LoginReadinessView {
+    pub site_id: i32,
+    pub ready: bool,
+    pub missing: Vec<String>,
+}
+
 /// Rejects anything that isn't a plausible `http(s)://` URL. This is not a
 /// full validator, only enough to reject obviously-wrong input before it
 /// reaches the browser automation layer.
@@ -169,6 +195,11 @@ pub fn validate_create_account(input: &CreateAccountInput) -> Result<(), String>
     Ok(())
 }
 
+pub fn validate_configure_login_workflow(input: &ConfigureLoginWorkflowInput) -> Result<(), String> {
+    validate_site_id(input.site_id)?;
+    validate_account_id(input.account_id)
+}
+
 pub fn validate_create_schedule(input: &CreateScheduleInput) -> Result<(), String> {
     validate_account_id(input.account_id)?;
     if !looks_like_time_of_day(&input.time_of_day) {
@@ -221,6 +252,24 @@ mod tests {
             enabled: true,
         };
         assert!(validate_set_allowlist_entry(&input).is_err());
+    }
+
+    #[test]
+    fn configure_login_workflow_rejects_non_positive_ids() {
+        let input = ConfigureLoginWorkflowInput {
+            site_id: 0,
+            account_id: 1,
+        };
+        assert!(validate_configure_login_workflow(&input).is_err());
+    }
+
+    #[test]
+    fn configure_login_workflow_accepts_valid_input() {
+        let input = ConfigureLoginWorkflowInput {
+            site_id: 1,
+            account_id: 1,
+        };
+        assert!(validate_configure_login_workflow(&input).is_ok());
     }
 
     #[test]
