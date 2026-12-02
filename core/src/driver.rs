@@ -1,5 +1,5 @@
 //! Browser Automation Driver core (documented at
-//! `contracts/browser-driver/v2.md`): given an account, drives the
+//! `contracts/browser-driver/v3.md`): given an account, drives the
 //! installed browser (T07) through the login + check-in flow using that
 //! account's site's confirmed selectors (T12) and decrypted credentials
 //! (T10), after first checking the allowlist (T09). No UI or Tauri
@@ -11,6 +11,10 @@
 //! login, the run waits for the user to clear it in the (always-visible,
 //! T07) browser window, up to a timeout, rather than ever trying to solve
 //! or script past it.
+//!
+//! And verifies the result (T16) rather than assuming success from a
+//! successful click: [`verify_checkin`] decides from the `checkin_status`
+//! element's own text whether the run is confirmed.
 
 use std::time::Duration;
 
@@ -37,7 +41,15 @@ pub const DEFAULT_HUMAN_VERIFICATION_TIMEOUT: Duration = Duration::from_secs(300
 /// those.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RunOutcome {
+    /// The check-in action was taken **and** [`verify_checkin`] found real
+    /// confirmation evidence on the page afterward (T16) -- never set just
+    /// because the click itself didn't error.
     Succeeded,
+    /// The check-in action was taken, but the page gave no confirmation
+    /// signal afterward (T16, AC-2): not assumed successful, and not
+    /// reported as an `Err` either, since nothing about the automation
+    /// itself failed.
+    Unverified,
     /// A human-verification step (CAPTCHA/OTP/MFA) was detected and had not
     /// cleared by `human_verification_timeout` (T15, AC-4): needs a
     /// person's attention, not silently failed.
@@ -150,9 +162,25 @@ async fn human_verification_showing<D: AutomationDriver>(driver: &mut D, selecto
     matches!(driver.read_text(selector).await, Ok(text) if !text.trim().is_empty())
 }
 
+/// Whether `status_text` (read from the `checkin_status` element right
+/// after the check-in click) counts as real confirmation evidence (T16).
+///
+/// There's no universal "success" string across sites, the same problem
+/// T15 has with CAPTCHA signatures, and the task scopes this to reusing
+/// the existing `checkin_status` selector rather than a second
+/// configurable pattern -- so this is deliberately the simplest rule that
+/// still refuses to assume success: the element must have had *some*
+/// visible text. A blank read means the click didn't produce anything the
+/// page itself confirmed, so it is never reported as [`RunOutcome::Succeeded`].
+/// Isolated as a pure function (no `Connection`/driver involved) so it's
+/// unit-testable against recorded/fake page states on its own (T16, AC-3).
+pub fn verify_checkin(status_text: &str) -> bool {
+    !status_text.trim().is_empty()
+}
+
 /// Polls `selector` until it stops showing (returns `true`) or `timeout`
 /// elapses (returns `false`). Never clicks, fills, or otherwise acts on
-/// the verification element itself (AC-3) -- only reads it.
+/// the verification element itself (T15, AC-3) -- only reads it.
 async fn wait_for_human_verification_to_clear<D: AutomationDriver>(
     driver: &mut D,
     selector: &str,
@@ -181,7 +209,10 @@ async fn wait_for_human_verification_to_clear<D: AutomationDriver>(
 ///
 /// `checkin_status`'s selector is used two ways, since T12's selector set
 /// has no separate action/status pair: it is clicked (performing the
-/// check-in action) and then read (producing [`RunResult::checkin_status_text`]).
+/// check-in action) and then read (producing [`RunResult::checkin_status_text`]
+/// and, via [`verify_checkin`], [`RunResult::outcome`] -- T16: a run is only
+/// [`RunOutcome::Succeeded`] once that read text is real confirmation
+/// evidence, never just because the click didn't error).
 ///
 /// `human_verification_timeout` bounds how long a detected CAPTCHA/OTP/MFA
 /// step (T15) is waited out before giving up as [`RunOutcome::AwaitingHuman`]
@@ -236,11 +267,20 @@ pub async fn run_checkin<D: AutomationDriver>(
     driver.click(&status_selector).await?;
     let checkin_status_text = driver.read_text(&status_selector).await?;
 
-    Ok(RunResult {
-        outcome: RunOutcome::Succeeded,
-        message: "login and check-in action completed".to_string(),
-        checkin_status_text: Some(checkin_status_text),
-    })
+    if verify_checkin(&checkin_status_text) {
+        Ok(RunResult {
+            outcome: RunOutcome::Succeeded,
+            message: "login and check-in action completed".to_string(),
+            checkin_status_text: Some(checkin_status_text),
+        })
+    } else {
+        Ok(RunResult {
+            outcome: RunOutcome::Unverified,
+            message: "check-in was attempted, but the page gave no confirmation signal; not reporting this as a success"
+                .to_string(),
+            checkin_status_text: Some(checkin_status_text),
+        })
+    }
 }
 
 #[cfg(test)]
@@ -535,5 +575,36 @@ mod tests {
             .unwrap();
 
         assert_eq!(result.outcome, RunOutcome::Succeeded);
+    }
+
+    #[test]
+    fn verify_checkin_requires_real_non_blank_evidence() {
+        assert!(verify_checkin("Checked in at 08:01"));
+        assert!(verify_checkin("  Hadir  "), "surrounding whitespace shouldn't matter");
+        assert!(!verify_checkin(""));
+        assert!(!verify_checkin("   "), "whitespace-only is not real evidence either");
+    }
+
+    #[tokio::test]
+    async fn an_empty_status_element_is_reported_unverified_not_succeeded() {
+        let conn = open_and_migrate(":memory:").unwrap();
+        let (_site_id, account_id) = fully_configured_site(&conn);
+
+        // No text seeded for "#status" -- FakeDriver::read_text defaults to
+        // "", simulating a status element that exists but never confirmed
+        // anything (AC-2).
+        let mut driver = FakeDriver::default();
+
+        let result = run_checkin(&conn, &mut driver, account_id, Duration::from_millis(50))
+            .await
+            .unwrap();
+
+        assert_eq!(result.outcome, RunOutcome::Unverified);
+        assert_eq!(result.checkin_status_text.as_deref(), Some(""));
+        assert!(
+            driver.calls.contains(&"click:#status".to_string()),
+            "the check-in action should still have been attempted: {:?}",
+            driver.calls
+        );
     }
 }
