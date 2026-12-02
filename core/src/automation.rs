@@ -10,6 +10,14 @@ use std::path::PathBuf;
 
 use async_trait::async_trait;
 
+/// `cargo test` runs tests in parallel by default; launching several real
+/// browser instances at once has been observed to make the launch itself
+/// fail (profile/port contention). Every test anywhere in this crate that
+/// launches a real browser must acquire this lock first, to serialize just
+/// that part across modules.
+#[cfg(test)]
+pub(crate) static BROWSER_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[derive(Debug)]
 pub enum AutomationError {
     /// Neither Chrome nor Edge could be found installed on this machine.
@@ -267,12 +275,6 @@ impl AutomationDriver for FakeDriver {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// `cargo test` runs tests in parallel by default; launching several real
-    /// browser instances at once has been observed to make the launch itself
-    /// fail (profile/port contention), so every test that launches a real
-    /// browser acquires this lock first to serialize just that part.
-    static BROWSER_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     #[tokio::test]
     async fn fake_driver_records_calls_and_state() {

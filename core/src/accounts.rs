@@ -79,6 +79,25 @@ pub fn list_accounts(conn: &Connection, site_id: i32) -> Result<Vec<AccountSumma
     rows.collect::<Result<Vec<_>, _>>().map_err(AccountsError::from)
 }
 
+/// Looks up one account (never its secret) by id, e.g. to resolve the
+/// `site_id` an automation run needs before it can look up selectors.
+pub fn get_account(conn: &Connection, account_id: i32) -> Result<Option<AccountSummary>, AccountsError> {
+    conn.query_row(
+        "SELECT id, site_id, label, username FROM accounts WHERE id = ?1",
+        params![account_id],
+        |row| {
+            Ok(AccountSummary {
+                id: row.get(0)?,
+                site_id: row.get(1)?,
+                label: row.get(2)?,
+                username: row.get(3)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(AccountsError::from)
+}
+
 /// Decrypts and returns `(username, secret)` for one automation run.
 ///
 /// Callers must keep the returned secret in a short-lived variable inside
@@ -157,6 +176,18 @@ mod tests {
             !captured.contains(SECRET),
             "a log line captured the plaintext secret: {captured}"
         );
+    }
+
+    #[test]
+    fn get_account_resolves_site_id_without_the_secret() {
+        let conn = test_conn();
+        let site_id = a_site(&conn);
+        let account = create_account(&conn, site_id, "Utama", "alice", "hunter2-correct").unwrap();
+
+        let found = get_account(&conn, account.id).unwrap().expect("account should exist");
+        assert_eq!(found.site_id, site_id);
+        assert_eq!(found.username, "alice");
+        assert!(get_account(&conn, account.id + 999).unwrap().is_none());
     }
 
     #[test]

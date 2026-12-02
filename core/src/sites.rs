@@ -73,6 +73,23 @@ pub fn list_sites(conn: &Connection) -> Result<Vec<SiteSummary>, SitesError> {
     rows.collect::<Result<Vec<_>, _>>().map_err(SitesError::from)
 }
 
+/// Looks up a site by id, if registered.
+pub fn get_site(conn: &Connection, site_id: i32) -> Result<Option<SiteSummary>, SitesError> {
+    conn.query_row(
+        "SELECT id, name, base_url FROM sites WHERE id = ?1",
+        params![site_id],
+        |row| {
+            Ok(SiteSummary {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                base_url: row.get(2)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(SitesError::from)
+}
+
 /// Looks up a site by its exact `base_url`, if registered.
 pub fn find_site_by_url(conn: &Connection, base_url: &str) -> Result<Option<SiteSummary>, SitesError> {
     conn.query_row(
@@ -117,6 +134,15 @@ mod tests {
         let err = insert_site(&conn, "Second", "https://example.com").unwrap_err();
         assert!(matches!(err, SitesError::DuplicateUrl));
         assert_eq!(err.to_string(), "a site with that URL is already registered");
+    }
+
+    #[test]
+    fn get_site_distinguishes_present_from_absent() {
+        let conn = test_conn();
+        let site = insert_site(&conn, "Contoh", "https://example.com").unwrap();
+
+        assert_eq!(get_site(&conn, site.id).unwrap().map(|s| s.id), Some(site.id));
+        assert!(get_site(&conn, site.id + 999).unwrap().is_none());
     }
 
     #[test]
