@@ -317,6 +317,26 @@ pub fn list_run_history(account_id: i32) -> Result<Vec<RunView>, String> {
     aergia_core::runs::list_run_history(&conn, account_id).map_err(|e| e.to_string())
 }
 
+/// The Execution History view's query (T27): one page of run history,
+/// optionally narrowed to one site and/or one `runs.status` value, most
+/// recent first. `limit`/`offset` are plain row counts (AC-2's filtering,
+/// paginated per the task's "keep the query simple" hint) -- the
+/// frontend defaults `limit` to
+/// `aergia_core::runs::RUN_HISTORY_DEFAULT_PAGE_SIZE` and knows there's
+/// no more once a page comes back shorter than it asked for.
+#[tauri::command]
+#[tracing::instrument]
+pub fn list_run_history_page(
+    site_id: Option<i32>,
+    status: Option<String>,
+    limit: i64,
+    offset: i64,
+) -> Result<Vec<RunView>, String> {
+    let conn = open_dedicated_connection()?;
+    aergia_core::runs::list_run_history_page(&conn, site_id, status.as_deref(), limit, offset)
+        .map_err(|e| e.to_string())
+}
+
 /// One scheduler tick (T19): checks every enabled schedule and either
 /// fires it (reusing `trigger_run`'s same `run_workflow`, with
 /// `trigger: "scheduled"`) or reports a miss, via `run_progress` /
