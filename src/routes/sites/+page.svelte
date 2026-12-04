@@ -7,6 +7,8 @@
   import type { SetAllowlistEntryInput } from "$lib/bindings/SetAllowlistEntryInput";
   import type { ComplianceFlagView } from "$lib/bindings/ComplianceFlagView";
   import type { SetComplianceFlagInput } from "$lib/bindings/SetComplianceFlagInput";
+  import type { RetryPolicyView } from "$lib/bindings/RetryPolicyView";
+  import type { SetRetryPolicyInput } from "$lib/bindings/SetRetryPolicyInput";
   import type { AccountSummary } from "$lib/bindings/AccountSummary";
   import type { CreateAccountInput } from "$lib/bindings/CreateAccountInput";
   import type { SelectorView } from "$lib/bindings/SelectorView";
@@ -27,6 +29,14 @@
   // T26: independent of `allowlist` -- a site can be allowlisted and
   // compliance-prohibited at the same time.
   let complianceFlags = $state<ComplianceFlagView[]>([]);
+  // T25: independent of both allowlist and compliance -- how many times
+  // (and how long to wait between) a scheduled run retries a transient
+  // failure. `list_retry_policies` only returns sites with an explicit
+  // row; these mirror aergia_core::retry_policy's own defaults for every
+  // other site.
+  const DEFAULT_MAX_RETRIES = 0;
+  const DEFAULT_RETRY_DELAY_SECONDS = 60;
+  let retryPolicies = $state<RetryPolicyView[]>([]);
   // Keyed by site_id. Accounts never carry the secret -- only id/label/username.
   let accountsBySite = $state<Record<number, AccountSummary[]>>({});
   let newSiteName = $state("");
@@ -87,6 +97,10 @@
 
   async function loadComplianceFlags() {
     complianceFlags = await invoke<ComplianceFlagView[]>("list_compliance_flags");
+  }
+
+  async function loadRetryPolicies() {
+    retryPolicies = await invoke<RetryPolicyView[]>("list_retry_policies");
   }
 
   async function loadAccounts(siteId: number) {
@@ -251,6 +265,24 @@
     await loadComplianceFlags();
   }
 
+  function maxRetriesOf(siteId: number): number {
+    return retryPolicies.find((p) => p.site_id === siteId)?.max_retries ?? DEFAULT_MAX_RETRIES;
+  }
+
+  function retryDelaySecondsOf(siteId: number): number {
+    return retryPolicies.find((p) => p.site_id === siteId)?.retry_delay_seconds ?? DEFAULT_RETRY_DELAY_SECONDS;
+  }
+
+  async function setRetryPolicy(siteId: number, maxRetries: number, retryDelaySeconds: number) {
+    const input: SetRetryPolicyInput = {
+      site_id: siteId,
+      max_retries: maxRetries,
+      retry_delay_seconds: retryDelaySeconds,
+    };
+    await invoke<RetryPolicyView>("set_retry_policy", { input });
+    await loadRetryPolicies();
+  }
+
   async function addSite(event: Event) {
     event.preventDefault();
     addSiteError = "";
@@ -303,6 +335,7 @@
   });
   loadAllowlist();
   loadComplianceFlags();
+  loadRetryPolicies();
 
   listen<RunProgressEvent>("run_progress", (event) => {
     runPhaseByAccount[event.payload.account_id] = event.payload.phase;
@@ -339,6 +372,29 @@
           regardless of the allowlist.
         </p>
       {/if}
+
+      <div class="retry-policy">
+        <label>
+          Max retries on a scheduled run's transient failure
+          <input
+            type="number"
+            min="0"
+            value={maxRetriesOf(site.id)}
+            onchange={(e) =>
+              setRetryPolicy(site.id, Number(e.currentTarget.value), retryDelaySecondsOf(site.id))}
+          />
+        </label>
+        <label>
+          Delay between retries (seconds)
+          <input
+            type="number"
+            min="0"
+            value={retryDelaySecondsOf(site.id)}
+            onchange={(e) =>
+              setRetryPolicy(site.id, maxRetriesOf(site.id), Number(e.currentTarget.value))}
+          />
+        </label>
+      </div>
 
       <div class="accounts">
         <ul class="account-list">
@@ -570,6 +626,24 @@
     margin: var(--space-1) 0 0;
     font-size: 0.9em;
     color: var(--color-danger);
+  }
+
+  .retry-policy {
+    display: flex;
+    gap: var(--space-3);
+    margin-top: var(--space-2);
+    font-size: 0.9em;
+    color: var(--color-text-muted);
+  }
+
+  .retry-policy label {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-1);
+  }
+
+  .retry-policy input {
+    width: 4rem;
   }
 
   .accounts {

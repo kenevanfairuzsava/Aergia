@@ -9,11 +9,11 @@ use aergia_core::automation::ChromiumoxideDriver;
 use aergia_core::ipc::{
     validate_add_site, validate_account_id, validate_configure_login_workflow, validate_create_account,
     validate_create_schedule, validate_save_checkin_steps, validate_set_allowlist_entry,
-    validate_set_compliance_flag, AccountSummary, AddSiteInput, AllowlistEntryView, CheckinStep,
-    ComplianceFlagView, ComplianceReminderEvent, ConfigureLoginWorkflowInput, CreateAccountInput,
-    CreateScheduleInput, DryRunResult, LoginConfigView, LoginReadinessView, RunProgressEvent, RunView,
-    SaveCheckinStepsInput, ScheduleMissedEvent, ScheduleView, SelectorView, SetAllowlistEntryInput,
-    SetComplianceFlagInput, SiteSummary,
+    validate_set_compliance_flag, validate_set_retry_policy, AccountSummary, AddSiteInput, AllowlistEntryView,
+    CheckinStep, ComplianceFlagView, ComplianceReminderEvent, ConfigureLoginWorkflowInput, CreateAccountInput,
+    CreateScheduleInput, DryRunResult, LoginConfigView, LoginReadinessView, RetryPolicyView, RunProgressEvent,
+    RunView, SaveCheckinStepsInput, ScheduleMissedEvent, ScheduleView, SelectorView, SetAllowlistEntryInput,
+    SetComplianceFlagInput, SetRetryPolicyInput, SiteSummary,
 };
 use tauri::Emitter;
 
@@ -249,6 +249,26 @@ pub fn set_compliance_flag(
     validate_set_compliance_flag(&input)?;
     let conn = db.0.lock().unwrap();
     aergia_core::compliance::set_compliance_flag(&conn, input.site_id, input.prohibited)
+        .map_err(|e| e.to_string())
+}
+
+/// T25, AC-4: `list_retry_policies` only returns sites with an explicit
+/// row -- the frontend defaults every other site to
+/// `aergia_core::retry_policy::DEFAULT_MAX_RETRIES`/`DEFAULT_RETRY_DELAY_SECONDS`
+/// itself, same as `aergia_core::retry_policy::get_retry_policy` does.
+#[tauri::command]
+#[tracing::instrument(skip(db))]
+pub fn list_retry_policies(db: tauri::State<AppDb>) -> Result<Vec<RetryPolicyView>, String> {
+    let conn = db.0.lock().unwrap();
+    aergia_core::retry_policy::list_retry_policies(&conn).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+#[tracing::instrument(skip(db))]
+pub fn set_retry_policy(input: SetRetryPolicyInput, db: tauri::State<AppDb>) -> Result<RetryPolicyView, String> {
+    validate_set_retry_policy(&input)?;
+    let conn = db.0.lock().unwrap();
+    aergia_core::retry_policy::set_retry_policy(&conn, input.site_id, input.max_retries, input.retry_delay_seconds)
         .map_err(|e| e.to_string())
 }
 
@@ -505,7 +525,10 @@ pub async fn run_scheduler_tick(
                     }
                 };
                 let app_for_events = app.clone();
-                match aergia_core::runs::run_workflow(
+                // T25: only the scheduled-run path retries a transient
+                // failure (per the site's own configured policy) --
+                // trigger_run/dry_run_test stay single-attempt.
+                match aergia_core::runs::run_workflow_with_retry(
                     conn,
                     &mut driver,
                     account_id,
@@ -525,7 +548,7 @@ pub async fn run_scheduler_tick(
                         // `conn` was consumed by this call and isn't given
                         // back on this path -- this tick ends early; the
                         // next one reopens a connection from scratch.
-                        tracing::error!(account_id, "scheduler tick: run_workflow bookkeeping failed: {e}");
+                        tracing::error!(account_id, "scheduler tick: run_workflow_with_retry bookkeeping failed: {e}");
                         return;
                     }
                 }

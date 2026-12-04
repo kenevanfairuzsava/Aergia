@@ -13,6 +13,7 @@ pub mod ipc;
 pub mod logging;
 pub mod login_config;
 pub mod profile;
+pub mod retry_policy;
 pub mod runs;
 pub mod scheduler;
 pub mod schedules;

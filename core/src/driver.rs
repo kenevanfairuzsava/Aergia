@@ -178,6 +178,18 @@ impl std::fmt::Display for DriverError {
 
 impl std::error::Error for DriverError {}
 
+impl DriverError {
+    /// T25, AC-1/AC-2: explicit classification, matched by variant --
+    /// never guessed from `to_string()`. Only a driver-level browser/
+    /// network hiccup is retryable; a policy decision (compliance/
+    /// allowlist), a configuration problem (missing selector/account/
+    /// site/credential), or a database error is not -- retrying any of
+    /// those would just fail the same way again.
+    pub fn is_retryable(&self) -> bool {
+        matches!(self, DriverError::Automation(_) | DriverError::StepFailed { .. })
+    }
+}
+
 impl From<ComplianceError> for DriverError {
     fn from(e: ComplianceError) -> Self {
         match e {
@@ -1243,5 +1255,24 @@ mod tests {
             DriverError::StepFailed { step, .. } => assert_eq!(step, "custom check-in step 1 (click)"),
             other => panic!("expected StepFailed, got {other:?}"),
         }
+    }
+
+    /// T25, AC-1/AC-2: a browser/network hiccup is retryable; every
+    /// policy or configuration problem is not.
+    #[test]
+    fn is_retryable_classifies_by_variant_not_message_text() {
+        assert!(DriverError::Automation(AutomationError::PickerTimedOut).is_retryable());
+        assert!(
+            DriverError::StepFailed { step: "fill login username".to_string(), source: AutomationError::PickerTimedOut }
+                .is_retryable()
+        );
+
+        assert!(!DriverError::ComplianceProhibited.is_retryable());
+        assert!(!DriverError::NotAllowlisted.is_retryable());
+        assert!(!DriverError::AccountNotFound.is_retryable());
+        assert!(!DriverError::SiteNotFound.is_retryable());
+        assert!(!DriverError::MissingSelector("checkin_status").is_retryable());
+        assert!(!DriverError::Db("disk I/O error".to_string()).is_retryable());
+        assert!(!DriverError::Credential("bad key".to_string()).is_retryable());
     }
 }

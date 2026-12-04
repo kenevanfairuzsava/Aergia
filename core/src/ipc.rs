@@ -53,6 +53,24 @@ pub struct SetComplianceFlagInput {
     pub prohibited: bool,
 }
 
+/// T25: a site with no row at all gets `max_retries: 0,
+/// retry_delay_seconds: 60` -- see `contracts/retry-policy/v1.md`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "../../src/lib/bindings/")]
+pub struct RetryPolicyView {
+    pub site_id: i32,
+    pub max_retries: i32,
+    pub retry_delay_seconds: i32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "../../src/lib/bindings/")]
+pub struct SetRetryPolicyInput {
+    pub site_id: i32,
+    pub max_retries: i32,
+    pub retry_delay_seconds: i32,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[ts(export, export_to = "../../src/lib/bindings/")]
 pub struct ScheduleView {
@@ -284,6 +302,17 @@ pub fn validate_set_allowlist_entry(input: &SetAllowlistEntryInput) -> Result<()
 
 pub fn validate_set_compliance_flag(input: &SetComplianceFlagInput) -> Result<(), String> {
     validate_site_id(input.site_id)
+}
+
+pub fn validate_set_retry_policy(input: &SetRetryPolicyInput) -> Result<(), String> {
+    validate_site_id(input.site_id)?;
+    if input.max_retries < 0 {
+        return Err("max_retries must not be negative".into());
+    }
+    if input.retry_delay_seconds < 0 {
+        return Err("retry_delay_seconds must not be negative".into());
+    }
+    Ok(())
 }
 
 /// Never logs `input` itself (it carries a plaintext secret): checks each
