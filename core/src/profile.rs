@@ -122,8 +122,8 @@ mod tests {
         assert!(!crate::allowlist::is_allowed(&conn, site_b.id).unwrap());
         assert_eq!(crate::schedules::list_schedules(&conn, account_a.id).unwrap().len(), 1);
         assert_eq!(crate::schedules::list_schedules(&conn, account_b.id).unwrap().len(), 0);
-        let history_a = crate::runs::list_run_history_page(&conn, Some(site_a.id), None, 10, 0).unwrap();
-        let history_b = crate::runs::list_run_history_page(&conn, Some(site_b.id), None, 10, 0).unwrap();
+        let history_a = crate::runs::list_run_history_page(&conn, Some(site_a.id), None, None, 10, 0).unwrap();
+        let history_b = crate::runs::list_run_history_page(&conn, Some(site_b.id), None, None, 10, 0).unwrap();
         assert_eq!(history_a.len(), 1);
         assert_eq!(history_b.len(), 0);
     }

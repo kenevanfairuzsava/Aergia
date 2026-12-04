@@ -132,6 +132,20 @@ pub fn get_account_credentials(conn: &Connection, account_id: i32) -> Result<(St
     Ok((username, secret))
 }
 
+/// Deletes one profile (T31, AC-3): only `account_id`'s own row, which
+/// -- via the schema's existing `ON DELETE CASCADE` on
+/// `schedules.account_id`/`runs.account_id` (and `ON DELETE SET NULL`
+/// on `app_state.active_account_id`) -- takes just that profile's own
+/// schedules, history, and "currently active" status with it. Never
+/// touches `selectors`/`login_config`/`checkin_steps`/`allowlist_entries`
+/// /`compliance_flags`/`retry_policies`: those are keyed by `site_id`,
+/// shared by every profile at that site, not this profile's to delete.
+/// Nor does it touch any other account at the same site.
+pub fn delete_account(conn: &Connection, account_id: i32) -> Result<(), AccountsError> {
+    conn.execute("DELETE FROM accounts WHERE id = ?1", params![account_id])?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -272,5 +286,22 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM accounts", [], |row| row.get(0))
             .unwrap();
         assert_eq!(count, 0, "the account row should be gone, not just unreadable");
+    }
+
+    /// T31, AC-3: deleting one profile must never touch a sibling
+    /// profile at the same site.
+    #[test]
+    fn deleting_a_profile_leaves_a_sibling_profile_at_the_same_site_untouched() {
+        let conn = test_conn();
+        let site_id = a_site(&conn);
+        let alice = create_account(&conn, site_id, "Utama", "alice", "alice-secret").unwrap();
+        let bob = create_account(&conn, site_id, "Kedua", "bob", "bob-secret").unwrap();
+
+        delete_account(&conn, alice.id).unwrap();
+
+        assert!(get_account(&conn, alice.id).unwrap().is_none());
+        let (bob_username, bob_secret) = get_account_credentials(&conn, bob.id).unwrap();
+        assert_eq!(bob_username, "bob");
+        assert_eq!(bob_secret, "bob-secret");
     }
 }

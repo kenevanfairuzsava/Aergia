@@ -24,6 +24,15 @@
   let sites = $state<SiteSummary[]>([]);
   let selectedSiteId = $state<number | "all">("all");
   let selectedStatus = $state<string>("all");
+
+  // T31, AC-1/AC-2: the active profile (if any) and its own site, so
+  // loadPage can tell "I'm looking at my own profile's default view"
+  // (scope to account_id too, so a sibling profile at the same site
+  // never shows up) apart from "I deliberately widened the site
+  // filter" (account scoping falls away, since that's no longer "my
+  // history" but a chosen broader view).
+  let activeProfileId = $state<number | null>(null);
+  let activeProfileSiteId = $state<number | null>(null);
   let runs = $state<RunView[]>([]);
   let hasMore = $state(true);
   let loading = $state(false);
@@ -54,8 +63,10 @@
     loadError = "";
     try {
       const offset = reset ? 0 : runs.length;
+      const scopedToOwnProfile = activeProfileId !== null && selectedSiteId === activeProfileSiteId;
       const page = await invoke<RunView[]>("list_run_history_page", {
         siteId: selectedSiteId === "all" ? null : selectedSiteId,
+        accountId: scopedToOwnProfile ? activeProfileId : null,
         status: selectedStatus === "all" ? null : selectedStatus,
         limit: PAGE_SIZE,
         offset,
@@ -111,7 +122,11 @@
     if (activeAccountId !== null) {
       const accounts = await invoke<AccountSummary[]>("list_all_accounts");
       const active = accounts.find((a) => a.id === activeAccountId);
-      if (active) selectedSiteId = active.site_id;
+      if (active) {
+        selectedSiteId = active.site_id;
+        activeProfileId = active.id;
+        activeProfileSiteId = active.site_id;
+      }
     }
     await loadPage(true);
   }
