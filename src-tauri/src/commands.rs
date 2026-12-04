@@ -72,6 +72,29 @@ pub fn list_accounts(site_id: i32, db: tauri::State<AppDb>) -> Result<Vec<Accoun
     aergia_core::accounts::list_accounts(&conn, site_id).map_err(|e| e.to_string())
 }
 
+/// Every account across every site (T30): the profile picker's source
+/// list on the Settings page.
+#[tauri::command]
+#[tracing::instrument(skip(db))]
+pub fn list_all_accounts(db: tauri::State<AppDb>) -> Result<Vec<AccountSummary>, String> {
+    let conn = db.0.lock().unwrap();
+    aergia_core::accounts::list_all_accounts(&conn).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+#[tracing::instrument(skip(db))]
+pub fn get_active_profile(db: tauri::State<AppDb>) -> Result<Option<i32>, String> {
+    let conn = db.0.lock().unwrap();
+    aergia_core::profile::get_active_profile(&conn).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+#[tracing::instrument(skip(db))]
+pub fn set_active_profile(account_id: Option<i32>, db: tauri::State<AppDb>) -> Result<(), String> {
+    let conn = db.0.lock().unwrap();
+    aergia_core::profile::set_active_profile(&conn, account_id).map_err(|e| e.to_string())
+}
+
 /// Launches a (visible) browser and navigates it to `site_id`'s URL, ready
 /// for [`pick_selector`] calls. Closes any session already open first.
 #[tauri::command]

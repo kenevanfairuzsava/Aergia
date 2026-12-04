@@ -79,6 +79,22 @@ pub fn list_accounts(conn: &Connection, site_id: i32) -> Result<Vec<AccountSumma
     rows.collect::<Result<Vec<_>, _>>().map_err(AccountsError::from)
 }
 
+/// Every account across every site (T30): the profile picker's source
+/// list, since a profile is just an account -- never selects
+/// `encrypted_secret`, same as [`list_accounts`].
+pub fn list_all_accounts(conn: &Connection) -> Result<Vec<AccountSummary>, AccountsError> {
+    let mut stmt = conn.prepare("SELECT id, site_id, label, username FROM accounts ORDER BY site_id, id")?;
+    let rows = stmt.query_map([], |row| {
+        Ok(AccountSummary {
+            id: row.get(0)?,
+            site_id: row.get(1)?,
+            label: row.get(2)?,
+            username: row.get(3)?,
+        })
+    })?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(AccountsError::from)
+}
+
 /// Looks up one account (never its secret) by id, e.g. to resolve the
 /// `site_id` an automation run needs before it can look up selectors.
 pub fn get_account(conn: &Connection, account_id: i32) -> Result<Option<AccountSummary>, AccountsError> {
@@ -225,6 +241,20 @@ mod tests {
         assert_eq!(accounts[0].username, "alice");
         // AccountSummary has no secret field at all -- this is a compile-time
         // guarantee, not just a runtime check.
+    }
+
+    #[test]
+    fn list_all_accounts_spans_every_site() {
+        let conn = test_conn();
+        let site_a = a_site(&conn);
+        let site_b = crate::sites::insert_site(&conn, "Lainnya", "https://lainnya.example.com").unwrap().id;
+        create_account(&conn, site_a, "Utama", "alice", "hunter2-correct").unwrap();
+        create_account(&conn, site_b, "Utama", "bob", "hunter2-correct").unwrap();
+
+        let all = list_all_accounts(&conn).unwrap();
+        assert_eq!(all.len(), 2);
+        assert!(all.iter().any(|a| a.site_id == site_a && a.username == "alice"));
+        assert!(all.iter().any(|a| a.site_id == site_b && a.username == "bob"));
     }
 
     #[test]
