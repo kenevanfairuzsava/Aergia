@@ -20,6 +20,11 @@
     { key: "sun", label: "Sun" },
   ] as const;
 
+  // Every IANA timezone the user can pick from (T24, AC-1) -- loaded once;
+  // it's the same fixed list for every schedule form on this page.
+  let timezones = $state<string[]>([]);
+  const systemTimezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+
   let sites = $state<SiteSummary[]>([]);
   // Keyed by site_id -- a site's schedule is set against whichever
   // account its login config (T11) already uses.
@@ -31,6 +36,10 @@
   let newTimezone = $state<Record<number, string>>({});
   let newDays = $state<Record<number, Set<string>>>({});
   let createError = $state<Record<number, string>>({});
+
+  async function loadTimezones() {
+    timezones = await invoke<string[]>("list_timezones");
+  }
 
   async function loadSites() {
     sites = await invoke<SiteSummary[]>("list_sites");
@@ -65,7 +74,7 @@
     const input: CreateScheduleInput = {
       account_id: accountId,
       time_of_day: newTime[accountId] ?? "",
-      timezone: newTimezone[accountId] || Intl.DateTimeFormat().resolvedOptions().timeZone,
+      timezone: newTimezone[accountId] || systemTimezone,
       days_of_week: days.join(","),
     };
     try {
@@ -78,6 +87,7 @@
     }
   }
 
+  loadTimezones();
   loadSites().then(() => {
     for (const site of sites) loadLoginConfig(site.id);
   });
@@ -118,10 +128,14 @@
 
         <form class="add-schedule" onsubmit={(e) => addSchedule(accountId, e)}>
           <input type="time" bind:value={newTime[accountId]} required />
-          <input
-            placeholder="IANA timezone, e.g. Asia/Jakarta"
-            bind:value={newTimezone[accountId]}
-          />
+          <select
+            value={newTimezone[accountId] ?? systemTimezone}
+            onchange={(e) => (newTimezone[accountId] = e.currentTarget.value)}
+          >
+            {#each timezones as tz (tz)}
+              <option value={tz}>{tz}</option>
+            {/each}
+          </select>
           <div class="days">
             {#each DAYS as day (day.key)}
               <label>
@@ -214,6 +228,7 @@
   }
 
   input,
+  select,
   button {
     border-radius: var(--radius-sm);
     border: 1px solid var(--color-border);

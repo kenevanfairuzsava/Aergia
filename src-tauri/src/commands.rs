@@ -207,6 +207,16 @@ pub fn set_allowlist_entry(
         .map_err(|e| e.to_string())
 }
 
+/// Every IANA timezone name the user can pick when creating a schedule
+/// (T24, AC-1): the same set `aergia_core::scheduler::decide` accepts, so
+/// there's nothing a user could select here that the scheduler would
+/// later reject.
+#[tauri::command]
+#[tracing::instrument]
+pub fn list_timezones() -> Vec<&'static str> {
+    aergia_core::scheduler::available_timezones()
+}
+
 #[tauri::command]
 #[tracing::instrument(skip(db))]
 pub fn list_schedules(account_id: i32, db: tauri::State<AppDb>) -> Result<Vec<ScheduleView>, String> {
