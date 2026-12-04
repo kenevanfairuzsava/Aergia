@@ -5,6 +5,8 @@
   import type { AddSiteInput } from "$lib/bindings/AddSiteInput";
   import type { AllowlistEntryView } from "$lib/bindings/AllowlistEntryView";
   import type { SetAllowlistEntryInput } from "$lib/bindings/SetAllowlistEntryInput";
+  import type { ComplianceFlagView } from "$lib/bindings/ComplianceFlagView";
+  import type { SetComplianceFlagInput } from "$lib/bindings/SetComplianceFlagInput";
   import type { AccountSummary } from "$lib/bindings/AccountSummary";
   import type { CreateAccountInput } from "$lib/bindings/CreateAccountInput";
   import type { SelectorView } from "$lib/bindings/SelectorView";
@@ -21,6 +23,9 @@
   // mock-backed `list_sites`/`add_site` commands and renders their JSON.
   let sites = $state<SiteSummary[]>([]);
   let allowlist = $state<AllowlistEntryView[]>([]);
+  // T26: independent of `allowlist` -- a site can be allowlisted and
+  // compliance-prohibited at the same time.
+  let complianceFlags = $state<ComplianceFlagView[]>([]);
   // Keyed by site_id. Accounts never carry the secret -- only id/label/username.
   let accountsBySite = $state<Record<number, AccountSummary[]>>({});
   let newSiteName = $state("");
@@ -71,6 +76,10 @@
 
   async function loadAllowlist() {
     allowlist = await invoke<AllowlistEntryView[]>("list_allowlist");
+  }
+
+  async function loadComplianceFlags() {
+    complianceFlags = await invoke<ComplianceFlagView[]>("list_compliance_flags");
   }
 
   async function loadAccounts(siteId: number) {
@@ -208,6 +217,16 @@
     await loadAllowlist();
   }
 
+  function isProhibited(siteId: number): boolean {
+    return complianceFlags.find((f) => f.site_id === siteId)?.prohibited ?? false;
+  }
+
+  async function toggleProhibited(siteId: number, prohibited: boolean) {
+    const input: SetComplianceFlagInput = { site_id: siteId, prohibited };
+    await invoke<ComplianceFlagView>("set_compliance_flag", { input });
+    await loadComplianceFlags();
+  }
+
   async function addSite(event: Event) {
     event.preventDefault();
     addSiteError = "";
@@ -259,6 +278,7 @@
     }
   });
   loadAllowlist();
+  loadComplianceFlags();
 
   listen<RunProgressEvent>("run_progress", (event) => {
     runPhaseByAccount[event.payload.account_id] = event.payload.phase;
@@ -280,7 +300,21 @@
           />
           Allowed to automate
         </label>
+        <label class="allow-toggle">
+          <input
+            type="checkbox"
+            checked={isProhibited(site.id)}
+            onchange={(e) => toggleProhibited(site.id, e.currentTarget.checked)}
+          />
+          Prohibits automation (compliance)
+        </label>
       </div>
+      {#if isProhibited(site.id)}
+        <p class="compliance-warning">
+          This site is flagged as prohibiting automation -- manual and scheduled runs are blocked
+          regardless of the allowlist.
+        </p>
+      {/if}
 
       <div class="accounts">
         <ul class="account-list">
@@ -484,6 +518,12 @@
     font-size: 0.9em;
     color: var(--color-text-muted);
     white-space: nowrap;
+  }
+
+  .compliance-warning {
+    margin: var(--space-1) 0 0;
+    font-size: 0.9em;
+    color: var(--color-danger);
   }
 
   .accounts {

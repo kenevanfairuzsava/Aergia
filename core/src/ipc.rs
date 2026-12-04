@@ -37,6 +37,22 @@ pub struct SetAllowlistEntryInput {
     pub enabled: bool,
 }
 
+/// T26: independent of [`AllowlistEntryView`] -- see
+/// `contracts/compliance/v1.md`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "../../src/lib/bindings/")]
+pub struct ComplianceFlagView {
+    pub site_id: i32,
+    pub prohibited: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "../../src/lib/bindings/")]
+pub struct SetComplianceFlagInput {
+    pub site_id: i32,
+    pub prohibited: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[ts(export, export_to = "../../src/lib/bindings/")]
 pub struct ScheduleView {
@@ -92,6 +108,17 @@ pub struct RunProgressEvent {
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[ts(export, export_to = "../../src/lib/bindings/")]
 pub struct ScheduleMissedEvent {
+    pub account_id: i32,
+}
+
+/// Payload for the `compliance_reminder` Tauri event (T26, AC-2): emitted
+/// by the scheduler when a schedule's fire time comes for a site flagged
+/// as prohibiting automation -- instead of ever launching the browser
+/// driver for it. Same lightweight shape as [`ScheduleMissedEvent`]: no
+/// `runs` row is implied by this event alone.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "../../src/lib/bindings/")]
+pub struct ComplianceReminderEvent {
     pub account_id: i32,
 }
 
@@ -231,6 +258,10 @@ pub fn validate_account_id(account_id: i32) -> Result<(), String> {
 }
 
 pub fn validate_set_allowlist_entry(input: &SetAllowlistEntryInput) -> Result<(), String> {
+    validate_site_id(input.site_id)
+}
+
+pub fn validate_set_compliance_flag(input: &SetComplianceFlagInput) -> Result<(), String> {
     validate_site_id(input.site_id)
 }
 

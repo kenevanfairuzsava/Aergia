@@ -6,6 +6,7 @@
   import type { ScheduleView } from "$lib/bindings/ScheduleView";
   import type { CreateScheduleInput } from "$lib/bindings/CreateScheduleInput";
   import type { ScheduleMissedEvent } from "$lib/bindings/ScheduleMissedEvent";
+  import type { ComplianceReminderEvent } from "$lib/bindings/ComplianceReminderEvent";
 
   // One scheduled run per day, per weekday checked (T19). Keyed by
   // 3-letter lowercase abbreviation, matching aergia_core::scheduler's
@@ -31,6 +32,9 @@
   let loginConfigBySite = $state<Record<number, LoginConfigView | null>>({});
   let schedulesByAccount = $state<Record<number, ScheduleView[]>>({});
   let missedByAccount = $state<Record<number, boolean>>({});
+  // T26, AC-2: set once the scheduler blocks a fire time for a
+  // compliance-prohibited site, instead of ever launching the browser.
+  let complianceReminderByAccount = $state<Record<number, boolean>>({});
 
   let newTime = $state<Record<number, string>>({});
   let newTimezone = $state<Record<number, string>>({});
@@ -95,6 +99,10 @@
   listen<ScheduleMissedEvent>("schedule_missed", (event) => {
     missedByAccount[event.payload.account_id] = true;
   });
+
+  listen<ComplianceReminderEvent>("compliance_reminder", (event) => {
+    complianceReminderByAccount[event.payload.account_id] = true;
+  });
 </script>
 
 <h1>Schedules</h1>
@@ -111,6 +119,13 @@
         {#if missedByAccount[accountId]}
           <p class="missed">
             A scheduled run was missed (the app wasn't running at the scheduled time).
+          </p>
+        {/if}
+
+        {#if complianceReminderByAccount[accountId]}
+          <p class="missed">
+            This site prohibits automation -- its scheduled run was skipped. Please check in
+            manually instead.
           </p>
         {/if}
 

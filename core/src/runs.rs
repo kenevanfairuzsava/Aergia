@@ -9,6 +9,7 @@ use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection, OptionalExtension, Row};
 
 use crate::automation::AutomationDriver;
+use crate::compliance::ComplianceError;
 use crate::driver::{self, RunOutcome, RunPhase};
 use crate::ipc::RunView;
 
@@ -113,6 +114,20 @@ pub fn last_scheduled_run_started_at(conn: &Connection, account_id: i32) -> Resu
         )
         .optional()?;
     Ok(text.and_then(|t| DateTime::parse_from_rfc3339(&t).ok().map(|dt| dt.with_timezone(&Utc))))
+}
+
+/// Records a `'failed'` run explaining that the site is flagged as
+/// compliance-prohibited (T26, AC-4), without ever touching a driver.
+/// Unlike `run_workflow`, which only discovers this (via
+/// `driver::prepare_run`) after a driver already exists, this is meant to
+/// be called by a Tauri command (`trigger_run`, the scheduler's tick)
+/// *before* launching one at all -- the caller must already have checked
+/// `compliance::is_prohibited` itself (AC-1: the browser must never even
+/// start for a flagged site).
+pub fn record_compliance_block(conn: &Connection, account_id: i32, trigger: &str) -> Result<RunView, RunsError> {
+    let run_id = insert_run(conn, account_id, trigger)?;
+    finalize_run(conn, run_id, "failed", false, &ComplianceError::Prohibited.to_string())?;
+    get_run(conn, run_id)?.ok_or_else(|| RunsError::Db("run row vanished immediately after finalizing".to_string()))
 }
 
 /// The state machine shared by the manual (T18) and scheduled (T19)
@@ -272,6 +287,19 @@ mod tests {
         assert_eq!(run.status, "failed");
         assert!(!run.verified);
         assert!(run.detail.as_deref().unwrap_or("").contains("allowlist"));
+    }
+
+    #[test]
+    fn record_compliance_block_records_a_failed_run_without_a_driver() {
+        let conn = open_and_migrate(":memory:").unwrap();
+        let account_id = fully_configured_site(&conn);
+
+        let run = record_compliance_block(&conn, account_id, "manual").unwrap();
+
+        assert_eq!(run.status, "failed");
+        assert!(!run.verified);
+        assert_eq!(run.trigger, "manual");
+        assert!(run.detail.as_deref().unwrap_or("").contains("prohibits automation"));
     }
 
     #[tokio::test]
