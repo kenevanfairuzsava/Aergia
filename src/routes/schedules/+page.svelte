@@ -32,6 +32,9 @@
   let loginConfigBySite = $state<Record<number, LoginConfigView | null>>({});
   let schedulesByAccount = $state<Record<number, ScheduleView[]>>({});
   let missedByAccount = $state<Record<number, boolean>>({});
+  // T30, AC-2: when set, only that profile's site is rendered below;
+  // null (no active profile) keeps showing every site, as before T30.
+  let activeProfileId = $state<number | null>(null);
   // T26, AC-2: set once the scheduler blocks a fire time for a
   // compliance-prohibited site, instead of ever launching the browser.
   let complianceReminderByAccount = $state<Record<number, boolean>>({});
@@ -95,6 +98,9 @@
   loadSites().then(() => {
     for (const site of sites) loadLoginConfig(site.id);
   });
+  invoke<number | null>("get_active_profile").then((id) => {
+    activeProfileId = id;
+  });
 
   listen<ScheduleMissedEvent>("schedule_missed", (event) => {
     missedByAccount[event.payload.account_id] = true;
@@ -109,7 +115,7 @@
 
 <ul class="site-list">
   {#each sites as site (site.id)}
-    {#if loginConfigBySite[site.id]}
+    {#if loginConfigBySite[site.id] && (activeProfileId === null || loginConfigBySite[site.id]!.account_id === activeProfileId)}
       {@const accountId = loginConfigBySite[site.id]!.account_id}
       <li>
         <div class="site-header">

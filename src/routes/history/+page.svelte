@@ -2,6 +2,7 @@
   import { invoke } from "@tauri-apps/api/core";
   import type { SiteSummary } from "$lib/bindings/SiteSummary";
   import type { RunView } from "$lib/bindings/RunView";
+  import type { AccountSummary } from "$lib/bindings/AccountSummary";
 
   // Every `runs.status` value the schema allows (core/migrations/0001_init.sql),
   // paired with a clear label (T27, AC-1) -- not every status every run
@@ -59,10 +60,20 @@
     loadPage(true);
   }
 
-  invoke<SiteSummary[]>("list_sites").then((loaded) => {
-    sites = loaded;
-  });
-  loadPage(true);
+  // T30, AC-2: if a profile is active, start scoped to its site instead
+  // of "All sites" -- still manually overridable via the select below.
+  async function initialize() {
+    sites = await invoke<SiteSummary[]>("list_sites");
+    const activeAccountId = await invoke<number | null>("get_active_profile");
+    if (activeAccountId !== null) {
+      const accounts = await invoke<AccountSummary[]>("list_all_accounts");
+      const active = accounts.find((a) => a.id === activeAccountId);
+      if (active) selectedSiteId = active.site_id;
+    }
+    await loadPage(true);
+  }
+
+  initialize();
 </script>
 
 <h1>History</h1>

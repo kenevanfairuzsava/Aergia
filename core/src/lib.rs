@@ -12,6 +12,7 @@ pub mod driver;
 pub mod ipc;
 pub mod logging;
 pub mod login_config;
+pub mod profile;
 pub mod runs;
 pub mod scheduler;
 pub mod schedules;
