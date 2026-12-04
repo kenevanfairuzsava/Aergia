@@ -57,6 +57,8 @@ pub fn run() {
             commands::close_selector_picker,
             commands::save_selector,
             commands::list_selectors,
+            commands::save_checkin_steps,
+            commands::get_checkin_steps,
             commands::configure_login_workflow,
             commands::get_login_config,
             commands::get_login_readiness,

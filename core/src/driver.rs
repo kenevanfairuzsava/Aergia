@@ -33,6 +33,8 @@ use rusqlite::Connection;
 use crate::accounts::{self, AccountsError};
 use crate::allowlist::{self, AllowlistError};
 use crate::automation::{AutomationDriver, AutomationError};
+use crate::checkin_steps::{self, CheckinStepsError};
+use crate::ipc::{CheckinStep, CheckinStepAction};
 use crate::selectors::{self, SelectorsError, HUMAN_VERIFICATION_KIND};
 use crate::sites::{self, SitesError};
 
@@ -178,6 +180,12 @@ impl From<SelectorsError> for DriverError {
     }
 }
 
+impl From<CheckinStepsError> for DriverError {
+    fn from(e: CheckinStepsError) -> Self {
+        DriverError::Db(e.to_string())
+    }
+}
+
 impl From<AutomationError> for DriverError {
     fn from(e: AutomationError) -> Self {
         DriverError::Automation(e)
@@ -221,6 +229,27 @@ async fn human_verification_showing<D: AutomationDriver>(driver: &mut D, selecto
 /// unit-testable against recorded/fake page states on its own (T16, AC-3).
 pub fn verify_checkin(status_text: &str) -> bool {
     !status_text.trim().is_empty()
+}
+
+/// Performs the check-in action itself (T21): `setup`'s saved custom step
+/// sequence, run in order, or -- when none was ever saved for this site
+/// (AC-3) -- the original behavior of a single click on `status_selector`
+/// (reusing it as the action trigger, same as before T21: T12's selector
+/// set has no separate action/status pair). Either way, the caller still
+/// reads `status_selector` afterward for T16's verification; this function
+/// only performs the action, never reads the result.
+async fn perform_checkin_action<D: AutomationDriver>(driver: &mut D, setup: &RunSetup) -> Result<(), DriverError> {
+    if setup.checkin_steps.is_empty() {
+        driver.click(&setup.status_selector).await?;
+        return Ok(());
+    }
+    for step in &setup.checkin_steps {
+        match step.action {
+            CheckinStepAction::Click => driver.click(&step.selector).await?,
+            CheckinStepAction::Fill => driver.fill(&step.selector, step.value.as_deref().unwrap_or("")).await?,
+        }
+    }
+    Ok(())
 }
 
 /// Polls `selector` until it stops showing (returns `true`) or `timeout`
@@ -300,6 +329,11 @@ pub(crate) struct RunSetup {
     submit_selector: String,
     status_selector: String,
     human_verification_selector: Option<String>,
+    /// The site's custom check-in action sequence (T21), in order. Empty
+    /// means no custom sequence was ever saved for this site: `execute_run`
+    /// then falls back to its original single click on `status_selector`
+    /// (AC-3).
+    checkin_steps: Vec<CheckinStep>,
     username: String,
     secret: String,
 }
@@ -316,6 +350,7 @@ pub(crate) fn prepare_run(conn: &Connection, account_id: i32) -> Result<RunSetup
     let submit_selector = find_selector(&all_selectors, "login_submit")?;
     let status_selector = find_selector(&all_selectors, "checkin_status")?;
     let human_verification_selector = find_selector_opt(&all_selectors, HUMAN_VERIFICATION_KIND);
+    let checkin_steps = checkin_steps::get_checkin_steps(conn, account.site_id)?;
 
     let (username, secret) = accounts::get_account_credentials(conn, account_id).map_err(DriverError::from)?;
 
@@ -327,6 +362,7 @@ pub(crate) fn prepare_run(conn: &Connection, account_id: i32) -> Result<RunSetup
         submit_selector,
         status_selector,
         human_verification_selector,
+        checkin_steps,
         username,
         secret,
     })
@@ -391,7 +427,7 @@ pub(crate) async fn execute_run<D: AutomationDriver, F: FnMut(RunPhase) + Send>(
     }
 
     on_phase(RunPhase::Running);
-    driver.click(&setup.status_selector).await?;
+    perform_checkin_action(driver, &setup).await?;
     let checkin_status_text = driver.read_text(&setup.status_selector).await?;
     on_phase(RunPhase::Verified);
 
@@ -432,6 +468,10 @@ mod tests {
         (site.id, account.id)
     }
 
+    /// Also covers T21, AC-3: `fully_configured_site` never saves a custom
+    /// check-in step sequence, so this exercises the fallback path --
+    /// `perform_checkin_action` must still reduce to the original single
+    /// click on `status_selector`.
     #[tokio::test]
     async fn runs_the_full_flow_against_the_fake_driver() {
         let conn = open_and_migrate(":memory:").unwrap();
@@ -880,6 +920,90 @@ mod tests {
                 "click:#submit",
             ],
             "login itself should still happen -- only the check-in action is skipped"
+        );
+    }
+
+    /// A driver wrapper whose `click(trigger_selector)` is what makes
+    /// `status_selector` start reading `confirmation_text` -- like
+    /// `RecordsStatusOnClick`, but the click that triggers it is a
+    /// different selector than the one read for verification, which is
+    /// exactly the shape a custom multi-step sequence has (T21): the last
+    /// step clicks something other than `checkin_status` itself.
+    struct ConfirmsStatusOnClick<D> {
+        inner: D,
+        trigger_selector: String,
+        status_selector: String,
+        confirmation_text: String,
+        triggered: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl<D: AutomationDriver> AutomationDriver for ConfirmsStatusOnClick<D> {
+        async fn navigate(&mut self, url: &str) -> Result<(), AutomationError> {
+            self.inner.navigate(url).await
+        }
+        async fn fill(&mut self, selector: &str, value: &str) -> Result<(), AutomationError> {
+            self.inner.fill(selector, value).await
+        }
+        async fn click(&mut self, selector: &str) -> Result<(), AutomationError> {
+            if selector == self.trigger_selector {
+                self.triggered = true;
+            }
+            self.inner.click(selector).await
+        }
+        async fn read_text(&mut self, selector: &str) -> Result<String, AutomationError> {
+            if selector == self.status_selector && self.triggered {
+                return Ok(self.confirmation_text.clone());
+            }
+            self.inner.read_text(selector).await
+        }
+        async fn current_url(&mut self) -> Result<String, AutomationError> {
+            self.inner.current_url().await
+        }
+    }
+
+    /// T21, AC-1/AC-2: a saved custom step sequence runs instead of the
+    /// default single click, in order, and the run is still verified off
+    /// `checkin_status` afterward exactly as an uncustomized run would be.
+    #[tokio::test]
+    async fn custom_checkin_steps_run_in_order_instead_of_the_default_click() {
+        let conn = open_and_migrate(":memory:").unwrap();
+        let (site_id, account_id) = fully_configured_site(&conn);
+        let steps = vec![
+            CheckinStep { action: CheckinStepAction::Click, selector: "#open-dropdown".into(), value: None },
+            CheckinStep { action: CheckinStepAction::Fill, selector: "#note".into(), value: Some("Hadir".into()) },
+            CheckinStep { action: CheckinStepAction::Click, selector: "#confirm".into(), value: None },
+        ];
+        checkin_steps::save_checkin_steps(&conn, site_id, &steps).unwrap();
+
+        let mut driver = ConfirmsStatusOnClick {
+            inner: FakeDriver::default(),
+            trigger_selector: "#confirm".to_string(),
+            status_selector: "#status".to_string(),
+            confirmation_text: "Checked in at 08:01".to_string(),
+            triggered: false,
+        };
+
+        let result = run_checkin(&conn, &mut driver, account_id, Duration::from_secs(1), |_phase| {})
+            .await
+            .unwrap();
+
+        assert_eq!(result.outcome, RunOutcome::Succeeded);
+        assert_eq!(result.checkin_status_text.as_deref(), Some("Checked in at 08:01"));
+        assert_eq!(
+            driver.inner.calls,
+            vec![
+                "navigate:https://example.com",
+                "fill:#username=alice",
+                "fill:#password=hunter2-correct",
+                "click:#submit",
+                "click:#open-dropdown",
+                "fill:#note=Hadir",
+                "click:#confirm",
+            ],
+            "the custom sequence should run in order instead of a single click:#status \
+             (AC-1/AC-2): {:?}",
+            driver.inner.calls
         );
     }
 

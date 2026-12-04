@@ -8,10 +8,11 @@
 use aergia_core::automation::ChromiumoxideDriver;
 use aergia_core::ipc::{
     validate_add_site, validate_account_id, validate_configure_login_workflow, validate_create_account,
-    validate_create_schedule, validate_set_allowlist_entry, AccountSummary, AddSiteInput,
-    AllowlistEntryView, ConfigureLoginWorkflowInput, CreateAccountInput, CreateScheduleInput,
-    LoginConfigView, LoginReadinessView, RunProgressEvent, RunView, ScheduleMissedEvent, ScheduleView,
-    SelectorView, SetAllowlistEntryInput, SiteSummary,
+    validate_create_schedule, validate_save_checkin_steps, validate_set_allowlist_entry, AccountSummary,
+    AddSiteInput, AllowlistEntryView, CheckinStep, ConfigureLoginWorkflowInput, CreateAccountInput,
+    CreateScheduleInput, LoginConfigView, LoginReadinessView, RunProgressEvent, RunView,
+    SaveCheckinStepsInput, ScheduleMissedEvent, ScheduleView, SelectorView, SetAllowlistEntryInput,
+    SiteSummary,
 };
 use tauri::Emitter;
 
@@ -139,6 +140,26 @@ pub fn save_selector(
 pub fn list_selectors(site_id: i32, db: tauri::State<AppDb>) -> Result<Vec<SelectorView>, String> {
     let conn = db.0.lock().unwrap();
     aergia_core::selectors::list_selectors(&conn, site_id).map_err(|e| e.to_string())
+}
+
+/// Replaces `input.site_id`'s whole check-in step sequence (T21). An empty
+/// `steps` clears any custom sequence, falling back to the driver's
+/// default single click (AC-3).
+#[tauri::command]
+#[tracing::instrument(skip(db))]
+pub fn save_checkin_steps(input: SaveCheckinStepsInput, db: tauri::State<AppDb>) -> Result<Vec<CheckinStep>, String> {
+    validate_save_checkin_steps(&input)?;
+    let conn = db.0.lock().unwrap();
+    aergia_core::checkin_steps::save_checkin_steps(&conn, input.site_id, &input.steps).map_err(|e| e.to_string())
+}
+
+/// `site_id`'s saved check-in step sequence (T21, AC-4) -- empty if none
+/// was ever saved.
+#[tauri::command]
+#[tracing::instrument(skip(db))]
+pub fn get_checkin_steps(site_id: i32, db: tauri::State<AppDb>) -> Result<Vec<CheckinStep>, String> {
+    let conn = db.0.lock().unwrap();
+    aergia_core::checkin_steps::get_checkin_steps(&conn, site_id).map_err(|e| e.to_string())
 }
 
 #[tauri::command]

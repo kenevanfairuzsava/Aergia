@@ -4,6 +4,7 @@
 pub mod accounts;
 pub mod allowlist;
 pub mod automation;
+pub mod checkin_steps;
 pub mod credential;
 pub mod db;
 pub mod driver;

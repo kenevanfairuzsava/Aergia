@@ -104,6 +104,33 @@ pub struct SelectorView {
     pub confirmed_at: Option<String>,
 }
 
+/// One step of a site's custom check-in sequence (T21). `Click` ignores
+/// `value`; `Fill` requires it -- enforced by [`validate_checkin_steps`],
+/// not by the type itself, so the frontend can build a step with a blank
+/// value as the user types without fighting a `null` default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "../../src/lib/bindings/")]
+#[serde(rename_all = "snake_case")]
+pub enum CheckinStepAction {
+    Click,
+    Fill,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "../../src/lib/bindings/")]
+pub struct CheckinStep {
+    pub action: CheckinStepAction,
+    pub selector: String,
+    pub value: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "../../src/lib/bindings/")]
+pub struct SaveCheckinStepsInput {
+    pub site_id: i32,
+    pub steps: Vec<CheckinStep>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[ts(export, export_to = "../../src/lib/bindings/")]
 pub struct AccountSummary {
@@ -228,6 +255,27 @@ pub fn validate_configure_login_workflow(input: &ConfigureLoginWorkflowInput) ->
     validate_account_id(input.account_id)
 }
 
+/// A step list is valid if every `Fill` step names a non-empty `value` and
+/// every step names a non-empty `selector` -- a `Click` step's `value`, if
+/// any, is simply ignored by the driver, so it isn't checked here. An
+/// empty list is always valid (AC-3: it means "no custom sequence").
+pub fn validate_checkin_steps(steps: &[CheckinStep]) -> Result<(), String> {
+    for (i, step) in steps.iter().enumerate() {
+        if step.selector.trim().is_empty() {
+            return Err(format!("step {}: selector must not be empty", i + 1));
+        }
+        if step.action == CheckinStepAction::Fill && step.value.as_deref().unwrap_or("").is_empty() {
+            return Err(format!("step {}: a fill step needs a non-empty value", i + 1));
+        }
+    }
+    Ok(())
+}
+
+pub fn validate_save_checkin_steps(input: &SaveCheckinStepsInput) -> Result<(), String> {
+    validate_site_id(input.site_id)?;
+    validate_checkin_steps(&input.steps)
+}
+
 pub fn validate_create_schedule(input: &CreateScheduleInput) -> Result<(), String> {
     validate_account_id(input.account_id)?;
     if !looks_like_time_of_day(&input.time_of_day) {
@@ -298,6 +346,41 @@ mod tests {
             account_id: 1,
         };
         assert!(validate_configure_login_workflow(&input).is_ok());
+    }
+
+    #[test]
+    fn checkin_steps_rejects_a_fill_step_with_no_value() {
+        let steps = vec![CheckinStep {
+            action: CheckinStepAction::Fill,
+            selector: "#amount".into(),
+            value: None,
+        }];
+        assert!(validate_checkin_steps(&steps).is_err());
+    }
+
+    #[test]
+    fn checkin_steps_rejects_an_empty_selector() {
+        let steps = vec![CheckinStep {
+            action: CheckinStepAction::Click,
+            selector: "   ".into(),
+            value: None,
+        }];
+        assert!(validate_checkin_steps(&steps).is_err());
+    }
+
+    #[test]
+    fn checkin_steps_accepts_a_click_step_with_no_value() {
+        let steps = vec![CheckinStep {
+            action: CheckinStepAction::Click,
+            selector: "#confirm".into(),
+            value: None,
+        }];
+        assert!(validate_checkin_steps(&steps).is_ok());
+    }
+
+    #[test]
+    fn checkin_steps_accepts_an_empty_list() {
+        assert!(validate_checkin_steps(&[]).is_ok());
     }
 
     #[test]

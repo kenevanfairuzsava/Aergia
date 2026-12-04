@@ -8,6 +8,9 @@
   import type { AccountSummary } from "$lib/bindings/AccountSummary";
   import type { CreateAccountInput } from "$lib/bindings/CreateAccountInput";
   import type { SelectorView } from "$lib/bindings/SelectorView";
+  import type { CheckinStep } from "$lib/bindings/CheckinStep";
+  import type { CheckinStepAction } from "$lib/bindings/CheckinStepAction";
+  import type { SaveCheckinStepsInput } from "$lib/bindings/SaveCheckinStepsInput";
   import type { LoginConfigView } from "$lib/bindings/LoginConfigView";
   import type { ConfigureLoginWorkflowInput } from "$lib/bindings/ConfigureLoginWorkflowInput";
   import type { LoginReadinessView } from "$lib/bindings/LoginReadinessView";
@@ -40,6 +43,12 @@
   let selectorValues = $state<Record<number, Record<string, string>>>({});
   let selectorPickerOpenFor = $state<number | null>(null);
   let selectorError = $state<Record<number, string>>({});
+
+  // Custom check-in step sequence (T21), keyed by site_id. An empty array
+  // means "no custom sequence" -- the driver falls back to its default
+  // single click on checkin_status.
+  let checkinStepsBySite = $state<Record<number, CheckinStep[]>>({});
+  let checkinStepsError = $state<Record<number, string>>({});
 
   // Which stored account (credential) each site's automated login uses
   // (T11). Keyed by site_id; never carries the secret, only account_id.
@@ -109,6 +118,43 @@
     await loadLoginConfig(siteId);
   }
 
+  async function loadCheckinSteps(siteId: number) {
+    checkinStepsBySite[siteId] = await invoke<CheckinStep[]>("get_checkin_steps", { siteId });
+  }
+
+  function addCheckinStep(siteId: number) {
+    const steps = checkinStepsBySite[siteId] ?? [];
+    checkinStepsBySite[siteId] = [...steps, { action: "click" as CheckinStepAction, selector: "", value: null }];
+  }
+
+  function removeCheckinStep(siteId: number, index: number) {
+    checkinStepsBySite[siteId] = (checkinStepsBySite[siteId] ?? []).filter((_, i) => i !== index);
+  }
+
+  function moveCheckinStep(siteId: number, index: number, direction: -1 | 1) {
+    const steps = [...(checkinStepsBySite[siteId] ?? [])];
+    const target = index + direction;
+    if (target < 0 || target >= steps.length) return;
+    [steps[index], steps[target]] = [steps[target], steps[index]];
+    checkinStepsBySite[siteId] = steps;
+  }
+
+  function updateCheckinStep(siteId: number, index: number, patch: Partial<CheckinStep>) {
+    const steps = [...(checkinStepsBySite[siteId] ?? [])];
+    steps[index] = { ...steps[index], ...patch };
+    checkinStepsBySite[siteId] = steps;
+  }
+
+  async function saveCheckinSteps(siteId: number) {
+    checkinStepsError[siteId] = "";
+    const input: SaveCheckinStepsInput = { site_id: siteId, steps: checkinStepsBySite[siteId] ?? [] };
+    try {
+      checkinStepsBySite[siteId] = await invoke<CheckinStep[]>("save_checkin_steps", { input });
+    } catch (err) {
+      checkinStepsError[siteId] = String(err);
+    }
+  }
+
   async function loadLoginConfig(siteId: number) {
     loginConfigBySite[siteId] = await invoke<LoginConfigView | null>("get_login_config", { siteId });
     loginReadinessBySite[siteId] = await invoke<LoginReadinessView>("get_login_readiness", { siteId });
@@ -173,6 +219,7 @@
       await loadSites();
       await loadAccounts(site.id);
       await loadSelectors(site.id);
+      await loadCheckinSteps(site.id);
       await loadLoginConfig(site.id);
       if (loginConfigBySite[site.id]) await loadLastRun(loginConfigBySite[site.id]!.account_id);
     } catch (err) {
@@ -205,6 +252,7 @@
     for (const site of sites) {
       loadAccounts(site.id);
       loadSelectors(site.id);
+      loadCheckinSteps(site.id);
       loadLoginConfig(site.id).then(() => {
         if (loginConfigBySite[site.id]) loadLastRun(loginConfigBySite[site.id]!.account_id);
       });
@@ -287,6 +335,58 @@
         {/each}
         {#if selectorError[site.id]}
           <p class="error">{selectorError[site.id]}</p>
+        {/if}
+      </div>
+
+      <div class="checkin-steps">
+        <div class="checkin-steps-header">
+          <span>Check-in steps (optional)</span>
+          <button type="button" onclick={() => addCheckinStep(site.id)}>Add step</button>
+        </div>
+        {#if (checkinStepsBySite[site.id] ?? []).length === 0}
+          <p class="checkin-steps-empty">
+            No custom sequence — the default single click on the check-in status selector is used.
+          </p>
+        {/if}
+        {#each checkinStepsBySite[site.id] ?? [] as step, index (index)}
+          <div class="checkin-step-row">
+            <span class="checkin-step-order">{index + 1}</span>
+            <select
+              value={step.action}
+              onchange={(e) =>
+                updateCheckinStep(site.id, index, { action: e.currentTarget.value as CheckinStepAction })}
+            >
+              <option value="click">Click</option>
+              <option value="fill">Fill</option>
+            </select>
+            <input
+              placeholder="CSS selector"
+              value={step.selector}
+              oninput={(e) => updateCheckinStep(site.id, index, { selector: e.currentTarget.value })}
+            />
+            {#if step.action === "fill"}
+              <input
+                placeholder="Value to fill"
+                value={step.value ?? ""}
+                oninput={(e) => updateCheckinStep(site.id, index, { value: e.currentTarget.value })}
+              />
+            {/if}
+            <button type="button" disabled={index === 0} onclick={() => moveCheckinStep(site.id, index, -1)}>
+              Up
+            </button>
+            <button
+              type="button"
+              disabled={index === (checkinStepsBySite[site.id]?.length ?? 0) - 1}
+              onclick={() => moveCheckinStep(site.id, index, 1)}
+            >
+              Down
+            </button>
+            <button type="button" onclick={() => removeCheckinStep(site.id, index)}>Remove</button>
+          </div>
+        {/each}
+        <button type="button" onclick={() => saveCheckinSteps(site.id)}>Save steps</button>
+        {#if checkinStepsError[site.id]}
+          <p class="error">{checkinStepsError[site.id]}</p>
         {/if}
       </div>
 
@@ -429,6 +529,45 @@
   }
 
   .selector-row input {
+    flex: 1;
+  }
+
+  .checkin-steps {
+    margin-top: var(--space-2);
+    padding-top: var(--space-2);
+    border-top: 1px solid var(--color-border);
+  }
+
+  .checkin-steps-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: var(--space-2);
+    font-weight: 500;
+  }
+
+  .checkin-steps-empty {
+    margin: 0 0 var(--space-2);
+    font-size: 0.9em;
+    color: var(--color-text-muted);
+  }
+
+  .checkin-step-row {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+    margin-bottom: var(--space-1);
+  }
+
+  .checkin-step-order {
+    width: 1.5em;
+    flex-shrink: 0;
+    text-align: right;
+    font-size: 0.9em;
+    color: var(--color-text-muted);
+  }
+
+  .checkin-step-row input {
     flex: 1;
   }
 
