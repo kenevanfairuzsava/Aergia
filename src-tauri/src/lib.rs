@@ -61,6 +61,7 @@ pub fn run() {
             commands::list_schedules,
             commands::create_schedule,
             commands::trigger_run,
+            commands::dry_run_test,
             commands::list_run_history,
             commands::list_run_history_page,
         ])

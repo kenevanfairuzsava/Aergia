@@ -18,6 +18,7 @@
   import type { LoginReadinessView } from "$lib/bindings/LoginReadinessView";
   import type { RunView } from "$lib/bindings/RunView";
   import type { RunProgressEvent } from "$lib/bindings/RunProgressEvent";
+  import type { DryRunResult } from "$lib/bindings/DryRunResult";
 
   // Proves the IPC contract (contracts/ipc/v1.md) end to end: calls the
   // mock-backed `list_sites`/`add_site` commands and renders their JSON.
@@ -69,6 +70,12 @@
   let runInFlightByAccount = $state<Record<number, boolean>>({});
   let lastRunByAccount = $state<Record<number, RunView | null>>({});
   let runErrorByAccount = $state<Record<number, string>>({});
+  // T22: "test this setup" runs the same workflow but is never recorded
+  // into history, so it gets its own result slot rather than sharing
+  // lastRunByAccount.
+  let dryRunInFlightByAccount = $state<Record<number, boolean>>({});
+  let dryRunResultByAccount = $state<Record<number, DryRunResult | null>>({});
+  let dryRunErrorByAccount = $state<Record<number, string>>({});
 
   async function loadSites() {
     sites = await invoke<SiteSummary[]>("list_sites");
@@ -203,6 +210,23 @@
       runErrorByAccount[accountId] = String(err);
     } finally {
       runInFlightByAccount[accountId] = false;
+      runPhaseByAccount[accountId] = null;
+    }
+  }
+
+  // T22: "test this setup" -- runs the full workflow (AC-1/AC-4) but its
+  // result is never recorded into attendance history (AC-2); mutually
+  // exclusive with "Run now" (both drive the same account's one browser).
+  async function testSetup(accountId: number) {
+    dryRunErrorByAccount[accountId] = "";
+    dryRunInFlightByAccount[accountId] = true;
+    runPhaseByAccount[accountId] = null;
+    try {
+      dryRunResultByAccount[accountId] = await invoke<DryRunResult>("dry_run_test", { accountId });
+    } catch (err) {
+      dryRunErrorByAccount[accountId] = String(err);
+    } finally {
+      dryRunInFlightByAccount[accountId] = false;
       runPhaseByAccount[accountId] = null;
     }
   }
@@ -452,15 +476,28 @@
         <div class="run">
           <div class="run-header">
             <span>Run</span>
-            <button
-              type="button"
-              disabled={!loginReadinessBySite[site.id]?.ready || runInFlightByAccount[accountId]}
-              onclick={() => triggerRun(accountId)}
-            >
-              {runInFlightByAccount[accountId] ? "Running…" : "Run now"}
-            </button>
+            <div class="run-actions">
+              <button
+                type="button"
+                disabled={!loginReadinessBySite[site.id]?.ready ||
+                  runInFlightByAccount[accountId] ||
+                  dryRunInFlightByAccount[accountId]}
+                onclick={() => triggerRun(accountId)}
+              >
+                {runInFlightByAccount[accountId] ? "Running…" : "Run now"}
+              </button>
+              <button
+                type="button"
+                disabled={!loginReadinessBySite[site.id]?.ready ||
+                  runInFlightByAccount[accountId] ||
+                  dryRunInFlightByAccount[accountId]}
+                onclick={() => testSetup(accountId)}
+              >
+                {dryRunInFlightByAccount[accountId] ? "Testing…" : "Test this setup"}
+              </button>
+            </div>
           </div>
-          {#if runInFlightByAccount[accountId] && runPhaseByAccount[accountId]}
+          {#if (runInFlightByAccount[accountId] || dryRunInFlightByAccount[accountId]) && runPhaseByAccount[accountId]}
             <p class="run-phase">Status: {runPhaseByAccount[accountId]}</p>
           {/if}
           {#if runErrorByAccount[accountId]}
@@ -470,6 +507,15 @@
             {@const run = lastRunByAccount[accountId]!}
             <p class="run-result" class:run-skipped={run.status === "skipped_duplicate"}>
               Last run: {run.status}{run.detail ? ` — ${run.detail}` : ""}
+            </p>
+          {/if}
+          {#if dryRunErrorByAccount[accountId]}
+            <p class="error">{dryRunErrorByAccount[accountId]}</p>
+          {/if}
+          {#if dryRunResultByAccount[accountId]}
+            {@const dryRun = dryRunResultByAccount[accountId]!}
+            <p class="run-result" class:run-skipped={dryRun.status === "skipped_duplicate"}>
+              Test result: {dryRun.status}{dryRun.detail ? ` — ${dryRun.detail}` : ""} (not recorded in history)
             </p>
           {/if}
         </div>
@@ -642,6 +688,11 @@
     align-items: center;
     justify-content: space-between;
     font-weight: 500;
+  }
+
+  .run-actions {
+    display: flex;
+    gap: var(--space-2);
   }
 
   .run-phase,

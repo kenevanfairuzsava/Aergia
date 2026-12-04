@@ -233,6 +233,35 @@ pub async fn run_workflow<D: AutomationDriver, F: FnMut(RunPhase) + Send>(
     Ok((conn, view))
 }
 
+/// T22's "test this setup": drives the exact same `prepare_run`/
+/// `execute_run` pair [`run_workflow`] does above -- same allowlist/
+/// compliance checks and human-verification pause (AC-4) -- but never
+/// calls [`insert_run`]/[`finalize_run`]: nothing is written into `runs`
+/// (AC-2), so there is no [`RunView`] to hand back, only the outcome
+/// itself. Takes `conn` by value, not `&Connection`, for the same reason
+/// [`run_workflow`] does: a `&Connection` held across `execute_run`'s
+/// `.await` would make the generated `Future` `!Send`, which a Tauri
+/// command's future must not be. See `contracts/runs/v4.md`.
+pub async fn run_dry_run<D: AutomationDriver, F: FnMut(RunPhase) + Send>(
+    conn: Connection,
+    driver: &mut D,
+    account_id: i32,
+    human_verification_timeout: Duration,
+    on_phase: F,
+) -> (Connection, crate::ipc::DryRunResult) {
+    tracing::info!(account_id, "dry run started");
+    let result = match driver::prepare_run(&conn, account_id) {
+        Ok(setup) => driver::execute_run(driver, setup, human_verification_timeout, on_phase).await,
+        Err(e) => Err(e),
+    };
+    let (status, verified, detail) = match &result {
+        Ok(r) => (outcome_status(r.outcome), r.outcome == RunOutcome::Succeeded, r.message.clone()),
+        Err(e) => ("failed", false, e.to_string()),
+    };
+    tracing::info!(status, verified, "dry run finished");
+    (conn, crate::ipc::DryRunResult { status: status.to_string(), verified, detail })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -506,5 +535,47 @@ mod tests {
         assert_eq!(history.len(), 2);
         assert_eq!(history[0].id, second.id);
         assert_eq!(history[1].id, first.id);
+    }
+
+    fn run_count(conn: &Connection) -> i64 {
+        conn.query_row("SELECT COUNT(*) FROM runs", [], |row| row.get(0)).unwrap()
+    }
+
+    /// T22, AC-1/AC-2: a dry run executes the full workflow (the driver
+    /// really is navigated/filled/clicked, same as a real run) and reports
+    /// the real outcome, but -- unlike [`run_workflow`] -- never writes a
+    /// `runs` row.
+    #[tokio::test]
+    async fn a_succeeded_dry_run_reports_the_outcome_but_writes_no_history_row() {
+        let conn = open_and_migrate(":memory:").unwrap();
+        let account_id = fully_configured_site(&conn);
+        let mut driver = RecordsStatusOnClick { inner: FakeDriver::default(), clicked: false };
+
+        let (conn, result) = run_dry_run(conn, &mut driver, account_id, Duration::from_secs(1), |_phase| {}).await;
+
+        assert_eq!(result.status, "succeeded");
+        assert!(result.verified);
+        assert!(driver.clicked, "a dry run must still actually drive the browser (AC-1)");
+        assert_eq!(run_count(&conn), 0, "a dry run must never be written into attendance history (AC-2)");
+    }
+
+    /// T22, AC-4: a dry run respects the allowlist exactly like a real run
+    /// -- it never reaches the driver for a site that isn't allowlisted --
+    /// and still writes no history row either way.
+    #[tokio::test]
+    async fn a_dry_run_respects_the_allowlist_like_a_real_run() {
+        let conn = open_and_migrate(":memory:").unwrap();
+        // Not allowlisted -- never reaches the browser.
+        let site = crate::sites::insert_site(&conn, "Contoh", "https://example.com").unwrap();
+        let account = accounts::create_account(&conn, site.id, "Utama", "alice", "hunter2-correct").unwrap();
+        let mut driver = FakeDriver::default();
+
+        let (conn, result) = run_dry_run(conn, &mut driver, account.id, Duration::from_secs(1), |_phase| {}).await;
+
+        assert_eq!(result.status, "failed");
+        assert!(!result.verified);
+        assert!(result.detail.contains("not on the allowlist"));
+        assert!(driver.calls.is_empty(), "a dry run blocked by the allowlist must never touch the driver");
+        assert_eq!(run_count(&conn), 0);
     }
 }

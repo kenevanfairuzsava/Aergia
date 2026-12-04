@@ -1,5 +1,5 @@
 //! Browser Automation Driver core (documented at
-//! `contracts/browser-driver/v8.md`): given an account, drives the
+//! `contracts/browser-driver/v9.md`): given an account, drives the
 //! installed browser (T07) through the login + check-in flow using that
 //! account's site's confirmed selectors (T12) and decrypted credentials
 //! (T10), after first checking the site isn't compliance-prohibited (T26)
@@ -35,6 +35,13 @@
 //! tagged with the calling `crate::runs::run_workflow`'s `run_id` span, and
 //! a `fill` call never logs its value, whether that's a login secret or a
 //! custom check-in step's text.
+//!
+//! And names where it broke (T22, `contracts/browser-driver/v9.md`): every
+//! driver call in [`execute_run`]/[`perform_checkin_action`] is wrapped so
+//! a failure becomes [`DriverError::StepFailed`], naming the step (e.g.
+//! "fill login username") rather than only the raw automation error --
+//! this is what lets [`crate::runs::run_dry_run`]'s "test this setup"
+//! report exactly which step broke.
 
 use std::time::Duration;
 
@@ -144,6 +151,13 @@ pub enum DriverError {
     Db(String),
     Credential(String),
     Automation(AutomationError),
+    /// T22, AC-3: a driver call failed partway through `execute_run` or
+    /// `perform_checkin_action` -- names which named step was in progress
+    /// (e.g. "fill login username", "custom check-in step 2 (click)"),
+    /// not just the raw CDP error on its own, so a dry run (or a real
+    /// run) can tell the user exactly where a broken selector or step
+    /// broke.
+    StepFailed { step: String, source: AutomationError },
 }
 
 impl std::fmt::Display for DriverError {
@@ -157,6 +171,7 @@ impl std::fmt::Display for DriverError {
             DriverError::Db(e) => write!(f, "database error: {e}"),
             DriverError::Credential(e) => write!(f, "credential error: {e}"),
             DriverError::Automation(e) => write!(f, "browser automation error: {e}"),
+            DriverError::StepFailed { step, source } => write!(f, "step '{step}' failed: {source}"),
         }
     }
 }
@@ -263,10 +278,20 @@ pub fn verify_checkin(status_text: &str) -> bool {
 /// set has no separate action/status pair). Either way, the caller still
 /// reads `status_selector` afterward for T16's verification; this function
 /// only performs the action, never reads the result.
+/// T22, AC-3: names which step [`execute_run`]/[`perform_checkin_action`]
+/// was on when `source` failed, so the message says where it broke, not
+/// just what the raw driver error was.
+fn step_failed(step: &str, source: AutomationError) -> DriverError {
+    DriverError::StepFailed { step: step.to_string(), source }
+}
+
 async fn perform_checkin_action<D: AutomationDriver>(driver: &mut D, setup: &RunSetup) -> Result<(), DriverError> {
     if setup.checkin_steps.is_empty() {
         tracing::info!(selector = %setup.status_selector, "performing check-in action: default click (no custom steps saved)");
-        driver.click(&setup.status_selector).await?;
+        driver
+            .click(&setup.status_selector)
+            .await
+            .map_err(|e| step_failed("perform check-in action (default click)", e))?;
         return Ok(());
     }
     // T28, AC-2: logs the selector and action kind only, never a Fill
@@ -276,11 +301,17 @@ async fn perform_checkin_action<D: AutomationDriver>(driver: &mut D, setup: &Run
         match step.action {
             CheckinStepAction::Click => {
                 tracing::info!(step = index, selector = %step.selector, action = "click", "performing check-in action: custom step");
-                driver.click(&step.selector).await?
+                driver
+                    .click(&step.selector)
+                    .await
+                    .map_err(|e| step_failed(&format!("custom check-in step {index} (click)"), e))?
             }
             CheckinStepAction::Fill => {
                 tracing::info!(step = index, selector = %step.selector, action = "fill", "performing check-in action: custom step");
-                driver.fill(&step.selector, step.value.as_deref().unwrap_or("")).await?
+                driver
+                    .fill(&step.selector, step.value.as_deref().unwrap_or(""))
+                    .await
+                    .map_err(|e| step_failed(&format!("custom check-in step {index} (fill)"), e))?
             }
         }
     }
@@ -421,21 +452,33 @@ pub(crate) async fn execute_run<D: AutomationDriver, F: FnMut(RunPhase) + Send>(
 ) -> Result<RunResult, DriverError> {
     on_phase(RunPhase::Running);
     tracing::info!(url = %setup.site_base_url, "navigating to site");
-    driver.navigate(&setup.site_base_url).await?;
+    driver
+        .navigate(&setup.site_base_url)
+        .await
+        .map_err(|e| step_failed("navigate to site", e))?;
     // T28, AC-2: every `fill` call below logs only the selector it's
     // filling, never the value -- true for the login secret here and for
     // every custom check-in step's `Fill` value in `perform_checkin_action`,
     // uniformly, rather than special-casing which values count as
     // "credentials."
     tracing::info!(selector = %setup.username_selector, "filling login username");
-    driver.fill(&setup.username_selector, &setup.username).await?;
+    driver
+        .fill(&setup.username_selector, &setup.username)
+        .await
+        .map_err(|e| step_failed("fill login username", e))?;
     tracing::info!(selector = %setup.password_selector, "filling login password");
-    driver.fill(&setup.password_selector, &setup.secret).await?;
+    driver
+        .fill(&setup.password_selector, &setup.secret)
+        .await
+        .map_err(|e| step_failed("fill login password", e))?;
     // `setup.secret` is never used again after this point and is dropped at
     // the end of this function's scope -- it is not cached or logged
     // anywhere.
     tracing::info!(selector = %setup.submit_selector, "submitting login form");
-    driver.click(&setup.submit_selector).await?;
+    driver
+        .click(&setup.submit_selector)
+        .await
+        .map_err(|e| step_failed("submit login form", e))?;
 
     if let Some(selector) = &setup.human_verification_selector {
         if human_verification_showing(driver, selector).await {
@@ -465,7 +508,10 @@ pub(crate) async fn execute_run<D: AutomationDriver, F: FnMut(RunPhase) + Send>(
     // "evidence of completion" means the same thing whether read before or
     // after the check-in click, against the same selector.
     on_phase(RunPhase::Checking);
-    let pre_check_status_text = driver.read_text(&setup.status_selector).await?;
+    let pre_check_status_text = driver
+        .read_text(&setup.status_selector)
+        .await
+        .map_err(|e| step_failed("read checkin_status before acting", e))?;
     // debug, not info: this is the live checkin_status element's own short
     // text (never a full page dump, AC-2), but still finer-grained page
     // state than the step narrative above -- visible once AERGIA_LOG=debug
@@ -484,7 +530,10 @@ pub(crate) async fn execute_run<D: AutomationDriver, F: FnMut(RunPhase) + Send>(
 
     on_phase(RunPhase::Running);
     perform_checkin_action(driver, &setup).await?;
-    let checkin_status_text = driver.read_text(&setup.status_selector).await?;
+    let checkin_status_text = driver
+        .read_text(&setup.status_selector)
+        .await
+        .map_err(|e| step_failed("read checkin_status after acting", e))?;
     tracing::debug!(status_text = %checkin_status_text, "read checkin_status after acting");
     on_phase(RunPhase::Verified);
 
@@ -1112,5 +1161,87 @@ mod tests {
             "the check-in action should have run: {:?}",
             driver.inner.calls
         );
+    }
+
+    /// Fails whichever single call matches `fails_selector`, with no
+    /// selector-specific detail of its own -- the point of T22, AC-3 is
+    /// that [`DriverError::StepFailed`] names the step even when the
+    /// underlying automation error (here, [`AutomationError::PickerTimedOut`],
+    /// reused only as a stand-in failure with no payload to construct) says
+    /// nothing about which selector it was for.
+    struct FailsOn<D> {
+        inner: D,
+        fails_selector: String,
+    }
+
+    #[async_trait::async_trait]
+    impl<D: AutomationDriver> AutomationDriver for FailsOn<D> {
+        async fn navigate(&mut self, url: &str) -> Result<(), AutomationError> {
+            self.inner.navigate(url).await
+        }
+        async fn fill(&mut self, selector: &str, value: &str) -> Result<(), AutomationError> {
+            if selector == self.fails_selector {
+                return Err(AutomationError::PickerTimedOut);
+            }
+            self.inner.fill(selector, value).await
+        }
+        async fn click(&mut self, selector: &str) -> Result<(), AutomationError> {
+            if selector == self.fails_selector {
+                return Err(AutomationError::PickerTimedOut);
+            }
+            self.inner.click(selector).await
+        }
+        async fn read_text(&mut self, selector: &str) -> Result<String, AutomationError> {
+            self.inner.read_text(selector).await
+        }
+        async fn current_url(&mut self) -> Result<String, AutomationError> {
+            self.inner.current_url().await
+        }
+    }
+
+    /// T22, AC-3: a broken selector's failure names the step it broke on,
+    /// not just the raw driver error.
+    #[tokio::test]
+    async fn a_broken_selector_names_which_step_failed() {
+        let conn = open_and_migrate(":memory:").unwrap();
+        let (_site_id, account_id) = fully_configured_site(&conn);
+        let mut driver = FailsOn { inner: FakeDriver::default(), fails_selector: "#submit".to_string() };
+
+        let err = run_checkin(&conn, &mut driver, account_id, Duration::from_secs(1), |_phase| {})
+            .await
+            .unwrap_err();
+
+        assert!(err.to_string().contains("submit login form"), "message should name the step: {err}");
+        match err {
+            DriverError::StepFailed { step, .. } => assert_eq!(step, "submit login form"),
+            other => panic!("expected StepFailed, got {other:?}"),
+        }
+    }
+
+    /// T22, AC-3: the same naming applies to a custom check-in step, with
+    /// its index and action kind, not just the login steps.
+    #[tokio::test]
+    async fn a_broken_custom_checkin_step_names_its_index_and_action() {
+        let conn = open_and_migrate(":memory:").unwrap();
+        let (site_id, account_id) = fully_configured_site(&conn);
+        crate::checkin_steps::save_checkin_steps(
+            &conn,
+            site_id,
+            &[
+                crate::ipc::CheckinStep { selector: "#open-dropdown".to_string(), action: CheckinStepAction::Click, value: None },
+                crate::ipc::CheckinStep { selector: "#broken".to_string(), action: CheckinStepAction::Click, value: None },
+            ],
+        )
+        .unwrap();
+        let mut driver = FailsOn { inner: FakeDriver::default(), fails_selector: "#broken".to_string() };
+
+        let err = run_checkin(&conn, &mut driver, account_id, Duration::from_secs(1), |_phase| {})
+            .await
+            .unwrap_err();
+
+        match err {
+            DriverError::StepFailed { step, .. } => assert_eq!(step, "custom check-in step 1 (click)"),
+            other => panic!("expected StepFailed, got {other:?}"),
+        }
     }
 }
