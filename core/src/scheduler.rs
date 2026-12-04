@@ -57,6 +57,15 @@ impl std::fmt::Display for SchedulerError {
 
 impl std::error::Error for SchedulerError {}
 
+/// Every IANA timezone name `chrono_tz` recognizes, for the frontend to
+/// populate a selection list with (T24, AC-1: a schedule's timezone is
+/// *selected*, not freehand-typed). Same strings `schedule.timezone`
+/// accepts and `decide` parses -- there is no separate, shorter "allowed"
+/// list.
+pub fn available_timezones() -> Vec<&'static str> {
+    chrono_tz::TZ_VARIANTS.iter().map(|tz| tz.name()).collect()
+}
+
 fn day_abbrev(weekday: Weekday) -> &'static str {
     match weekday {
         Weekday::Mon => "mon",
@@ -225,5 +234,83 @@ mod tests {
         let mut schedule = a_schedule();
         schedule.timezone = "Nowhere/Fake".to_string();
         assert!(decide(&schedule, jakarta_time(8, 0), None).is_err());
+    }
+
+    #[test]
+    fn available_timezones_includes_every_timezone_used_in_these_tests() {
+        let zones = available_timezones();
+        assert!(zones.contains(&"Asia/Jakarta"));
+        assert!(zones.contains(&"America/New_York"));
+    }
+
+    /// T24: unlike `a_schedule`'s Asia/Jakarta (UTC+7, never observes DST),
+    /// America/New_York genuinely switches offset across the year -- what
+    /// every test below needs. Every day of the week is included so none
+    /// of these tests depend on getting a date's weekday right by hand.
+    fn ny_schedule(time_of_day: &str) -> ScheduleView {
+        ScheduleView {
+            id: 1,
+            account_id: 1,
+            time_of_day: time_of_day.to_string(),
+            timezone: "America/New_York".to_string(),
+            days_of_week: "mon,tue,wed,thu,fri,sat,sun".to_string(),
+            enabled: true,
+        }
+    }
+
+    /// 2025-01-15 is well before the US's 2025 spring-forward
+    /// (2025-03-09): America/New_York is on standard time (EST, UTC-5)
+    /// that day, so 08:00 local is 13:00 UTC (T24, AC-2).
+    #[test]
+    fn fires_at_the_correct_utc_instant_while_on_standard_time() {
+        let decision = decide(&ny_schedule("08:00"), Utc.with_ymd_and_hms(2025, 1, 15, 13, 0, 0).unwrap(), None).unwrap();
+        assert_eq!(decision, ScheduleDecision::Fire);
+    }
+
+    /// 2025-07-15 is well after the 2025 spring-forward: America/New_York
+    /// is on daylight time (EDT, UTC-4) that day, so the *same* "08:00"
+    /// schedule now fires a full hour earlier in UTC (12:00, not 13:00)
+    /// than it did on `fires_at_the_correct_utc_instant_while_on_standard_time`
+    /// -- proving the offset is computed per-date, not fixed at UTC-5
+    /// (T24, AC-2). At the instant that *would* be 08:00 under the old
+    /// offset, it's really already 09:00 EDT -- an hour late, well past
+    /// the grace window.
+    #[test]
+    fn fires_at_the_correct_utc_instant_while_on_daylight_time() {
+        let schedule = ny_schedule("08:00");
+
+        let decision = decide(&schedule, Utc.with_ymd_and_hms(2025, 7, 15, 12, 0, 0).unwrap(), None).unwrap();
+        assert_eq!(decision, ScheduleDecision::Fire);
+
+        let decision = decide(&schedule, Utc.with_ymd_and_hms(2025, 7, 15, 13, 0, 0).unwrap(), None).unwrap();
+        assert_eq!(decision, ScheduleDecision::Missed);
+    }
+
+    /// 2025-03-09 is the day the US springs forward: America/New_York's
+    /// local clocks jump straight from 02:00 to 03:00, so 02:30 never
+    /// happens that day (`from_local_datetime` returns `None` for it, the
+    /// same `LocalResult` as any other local time that doesn't exist). A
+    /// schedule set for a now-nonexistent time should wait, not error or
+    /// misfire (T24, AC-4).
+    #[test]
+    fn a_schedule_time_inside_the_spring_forward_gap_never_fires_that_day() {
+        let schedule = ny_schedule("02:30");
+        // Comfortably after the transition in real wall-clock terms, so
+        // `now_local.date_naive()` is still 2025-03-09.
+        let decision = decide(&schedule, Utc.with_ymd_and_hms(2025, 3, 9, 12, 0, 0).unwrap(), None).unwrap();
+        assert_eq!(decision, ScheduleDecision::Wait);
+    }
+
+    /// 2025-11-02 is the day the US falls back: America/New_York's local
+    /// clocks go from 02:00 back to 01:00, so every wall-clock time from
+    /// 01:00 to 01:59:59 happens twice that day (`from_local_datetime`
+    /// returns `Ambiguous`, not `Single`). A schedule set for such a time
+    /// should wait rather than guess which occurrence was meant (T24,
+    /// AC-4).
+    #[test]
+    fn a_schedule_time_inside_the_fall_back_overlap_never_fires_that_day() {
+        let schedule = ny_schedule("01:30");
+        let decision = decide(&schedule, Utc.with_ymd_and_hms(2025, 11, 2, 18, 0, 0).unwrap(), None).unwrap();
+        assert_eq!(decision, ScheduleDecision::Wait);
     }
 }
