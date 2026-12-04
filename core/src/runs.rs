@@ -129,24 +129,29 @@ pub const RUN_HISTORY_DEFAULT_PAGE_SIZE: i64 = 20;
 
 /// A page of run history across every account at `site_id` (or every
 /// site at all, when `site_id` is `None`), most recent first, optionally
-/// narrowed to one `runs.status` value (T27, AC-1/AC-2). `offset` is a
-/// row count, not a page number: a caller keeps paging with
-/// `offset + results.len()`, and knows there's no more once a page comes
-/// back shorter than `limit` -- no `COUNT(*)` needed, per the task's
-/// "keep the query simple" hint.
+/// narrowed to one `runs.status` value (T27, AC-1/AC-2) and/or to one
+/// `account_id` (T31, AC-1/AC-2: so a caller showing "this profile's own
+/// history" never mixes in a sibling profile's runs at the same site --
+/// `site_id` alone can't tell two profiles at the same site apart).
+/// `offset` is a row count, not a page number: a caller keeps paging
+/// with `offset + results.len()`, and knows there's no more once a page
+/// comes back shorter than `limit` -- no `COUNT(*)` needed, per the
+/// task's "keep the query simple" hint.
 pub fn list_run_history_page(
     conn: &Connection,
     site_id: Option<i32>,
+    account_id: Option<i32>,
     status: Option<&str>,
     limit: i64,
     offset: i64,
 ) -> Result<Vec<RunView>, RunsError> {
     let mut stmt = conn.prepare(&format!(
         "SELECT {RUN_VIEW_COLUMNS} FROM runs r JOIN accounts a ON a.id = r.account_id
-         WHERE (?1 IS NULL OR a.site_id = ?1) AND (?2 IS NULL OR r.status = ?2)
-         ORDER BY r.started_at DESC, r.id DESC LIMIT ?3 OFFSET ?4"
+         WHERE (?1 IS NULL OR a.site_id = ?1) AND (?2 IS NULL OR r.account_id = ?2)
+           AND (?3 IS NULL OR r.status = ?3)
+         ORDER BY r.started_at DESC, r.id DESC LIMIT ?4 OFFSET ?5"
     ))?;
-    let rows = stmt.query_map(params![site_id, status, limit, offset], row_to_run_view)?;
+    let rows = stmt.query_map(params![site_id, account_id, status, limit, offset], row_to_run_view)?;
     rows.collect::<Result<Vec<_>, _>>().map_err(RunsError::from)
 }
 
@@ -500,22 +505,44 @@ mod tests {
         record_compliance_block(&conn, account_b, "manual").unwrap(); // status "failed", site B
 
         // No filters: both.
-        let all = list_run_history_page(&conn, None, None, 10, 0).unwrap();
+        let all = list_run_history_page(&conn, None, None, None, 10, 0).unwrap();
         assert_eq!(all.len(), 2);
 
         // Site A only.
         let site_a_id = all.iter().find(|r| r.account_id == account_a).unwrap().site_id;
-        let site_a_runs = list_run_history_page(&conn, Some(site_a_id), None, 10, 0).unwrap();
+        let site_a_runs = list_run_history_page(&conn, Some(site_a_id), None, None, 10, 0).unwrap();
         assert_eq!(site_a_runs.len(), 1);
         assert_eq!(site_a_runs[0].account_id, account_a);
 
         // Status filter that matches nothing.
-        let succeeded_only = list_run_history_page(&conn, None, Some("succeeded"), 10, 0).unwrap();
+        let succeeded_only = list_run_history_page(&conn, None, None, Some("succeeded"), 10, 0).unwrap();
         assert!(succeeded_only.is_empty());
 
         // Status filter that matches both.
-        let failed_only = list_run_history_page(&conn, None, Some("failed"), 10, 0).unwrap();
+        let failed_only = list_run_history_page(&conn, None, None, Some("failed"), 10, 0).unwrap();
         assert_eq!(failed_only.len(), 2);
+    }
+
+    /// T31, AC-1/AC-2: two profiles sharing a site must never see each
+    /// other's runs, even with no site filter applied -- `account_id`
+    /// alone pins the result to one profile.
+    #[test]
+    fn history_page_filters_by_account_even_within_the_same_site() {
+        let conn = open_and_migrate(":memory:").unwrap();
+        let account_a = fully_configured_site(&conn);
+        let site_id = accounts::get_account(&conn, account_a).unwrap().unwrap().site_id;
+        let account_b = accounts::create_account(&conn, site_id, "Kedua", "bob", "hunter2-correct").unwrap().id;
+
+        record_compliance_block(&conn, account_a, "manual").unwrap();
+        record_compliance_block(&conn, account_b, "manual").unwrap();
+
+        let account_a_only = list_run_history_page(&conn, None, Some(account_a), None, 10, 0).unwrap();
+        assert_eq!(account_a_only.len(), 1);
+        assert_eq!(account_a_only[0].account_id, account_a);
+
+        let account_b_only = list_run_history_page(&conn, None, Some(account_b), None, 10, 0).unwrap();
+        assert_eq!(account_b_only.len(), 1);
+        assert_eq!(account_b_only[0].account_id, account_b);
     }
 
     #[test]
@@ -526,9 +553,9 @@ mod tests {
             record_compliance_block(&conn, account_id, "manual").unwrap();
         }
 
-        let first_page = list_run_history_page(&conn, None, None, 2, 0).unwrap();
-        let second_page = list_run_history_page(&conn, None, None, 2, 2).unwrap();
-        let third_page = list_run_history_page(&conn, None, None, 2, 4).unwrap();
+        let first_page = list_run_history_page(&conn, None, None, None, 2, 0).unwrap();
+        let second_page = list_run_history_page(&conn, None, None, None, 2, 2).unwrap();
+        let third_page = list_run_history_page(&conn, None, None, None, 2, 4).unwrap();
 
         assert_eq!(first_page.len(), 2);
         assert_eq!(second_page.len(), 2);
@@ -590,7 +617,7 @@ mod tests {
         } // connection dropped, simulating the app closing
 
         let conn = open_and_migrate(path_str).unwrap(); // simulating the app reopening
-        let history = list_run_history_page(&conn, None, None, 10, 0).unwrap();
+        let history = list_run_history_page(&conn, None, None, None, 10, 0).unwrap();
         assert_eq!(history.len(), 1);
         assert_eq!(history[0].account_id, account_id);
     }
