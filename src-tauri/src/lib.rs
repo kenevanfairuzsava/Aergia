@@ -1,19 +1,8 @@
-mod commands;
+pub mod commands;
 
 use std::sync::Mutex;
 
 use commands::{AppDb, PickerSession};
-
-// Learn more about Tauri commands at https://tauri.app/develop/calling-rust/
-#[tauri::command]
-#[tracing::instrument]
-fn greet(name: &str) -> String {
-    format!(
-        "Hello, {}! You've been greeted from Rust! (aergia-core v{})",
-        name,
-        aergia_core::version()
-    )
-}
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -47,7 +36,6 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            greet,
             commands::list_sites,
             commands::add_site,
             commands::create_account,

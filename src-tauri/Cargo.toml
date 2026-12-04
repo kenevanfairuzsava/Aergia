@@ -27,3 +27,8 @@ tracing = "0.1"
 rusqlite = { version = "0.37", features = ["bundled"] }
 tokio = { version = "1", features = ["sync", "time"] }
 chrono = "0.4"
+
+[dev-dependencies]
+# Only for src-tauri/tests/ipc_acl.rs (T23, AC-3): tauri::test's mock
+# runtime, to drive the app's real IPC dispatch without a live window.
+tauri = { version = "2", features = ["test"] }
