@@ -95,6 +95,19 @@ pub struct RunView {
     pub finished_at: Option<String>,
 }
 
+/// T22: the outcome of a "test this setup" dry run -- the same
+/// `status`/`verified`/`detail` shape [`RunView`] carries, but never
+/// backed by a `runs` row (AC-2: a dry run is never written into
+/// attendance execution history, so there is no id/account_id/site_id/
+/// trigger/started_at/finished_at to report).
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "../../src/lib/bindings/")]
+pub struct DryRunResult {
+    pub status: String,
+    pub verified: bool,
+    pub detail: String,
+}
+
 /// Payload for the `run_progress` Tauri event (T18, AC-2): emitted once per
 /// [`crate::driver::RunPhase`] a triggered run moves through, so the
 /// frontend can show live status without polling anything. `phase` is

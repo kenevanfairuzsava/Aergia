@@ -11,7 +11,7 @@ use aergia_core::ipc::{
     validate_create_schedule, validate_save_checkin_steps, validate_set_allowlist_entry,
     validate_set_compliance_flag, AccountSummary, AddSiteInput, AllowlistEntryView, CheckinStep,
     ComplianceFlagView, ComplianceReminderEvent, ConfigureLoginWorkflowInput, CreateAccountInput,
-    CreateScheduleInput, LoginConfigView, LoginReadinessView, RunProgressEvent, RunView,
+    CreateScheduleInput, DryRunResult, LoginConfigView, LoginReadinessView, RunProgressEvent, RunView,
     SaveCheckinStepsInput, ScheduleMissedEvent, ScheduleView, SelectorView, SetAllowlistEntryInput,
     SetComplianceFlagInput, SiteSummary,
 };
@@ -330,6 +330,51 @@ pub async fn trigger_run(account_id: i32, app: tauri::AppHandle) -> Result<RunVi
     .map_err(|e| e.to_string())?;
 
     Ok(run)
+}
+
+/// T22's "test this setup": runs `aergia_core::runs::run_dry_run` instead
+/// of `run_workflow` -- same compliance short-circuit before the browser
+/// is even launched (AC-4), same `run_progress` events -- but never calls
+/// `record_compliance_block` (which would write a `runs` row): a dry run
+/// is never recorded into attendance execution history (AC-2), prohibited
+/// site or not.
+#[tauri::command]
+#[tracing::instrument(skip(app))]
+pub async fn dry_run_test(account_id: i32, app: tauri::AppHandle) -> Result<DryRunResult, String> {
+    validate_account_id(account_id)?;
+
+    let conn = open_dedicated_connection()?;
+
+    if let Some(account) = aergia_core::accounts::get_account(&conn, account_id).map_err(|e| e.to_string())? {
+        if aergia_core::compliance::is_prohibited(&conn, account.site_id).map_err(|e| e.to_string())? {
+            return Ok(DryRunResult {
+                status: "failed".to_string(),
+                verified: false,
+                detail: aergia_core::compliance::ComplianceError::Prohibited.to_string(),
+            });
+        }
+    }
+
+    let mut driver = ChromiumoxideDriver::launch().await.map_err(|e| e.to_string())?;
+
+    let (_conn, result) = aergia_core::runs::run_dry_run(
+        conn,
+        &mut driver,
+        account_id,
+        aergia_core::driver::DEFAULT_HUMAN_VERIFICATION_TIMEOUT,
+        move |phase| {
+            let _ = app.emit(
+                "run_progress",
+                RunProgressEvent {
+                    account_id,
+                    phase: aergia_core::driver::phase_label(phase).to_string(),
+                },
+            );
+        },
+    )
+    .await;
+
+    Ok(result)
 }
 
 #[tauri::command]
