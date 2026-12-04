@@ -52,6 +52,8 @@ pub fn run() {
             commands::get_login_readiness,
             commands::list_allowlist,
             commands::set_allowlist_entry,
+            commands::list_compliance_flags,
+            commands::set_compliance_flag,
             commands::list_timezones,
             commands::list_schedules,
             commands::create_schedule,

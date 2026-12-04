@@ -1,10 +1,11 @@
 //! Browser Automation Driver core (documented at
-//! `contracts/browser-driver/v5.md`): given an account, drives the
+//! `contracts/browser-driver/v7.md`): given an account, drives the
 //! installed browser (T07) through the login + check-in flow using that
 //! account's site's confirmed selectors (T12) and decrypted credentials
-//! (T10), after first checking the allowlist (T09). No UI or Tauri
-//! concerns here -- callable identically from a manual or scheduled
-//! trigger, which only ever need an `account_id`.
+//! (T10), after first checking the site isn't compliance-prohibited (T26)
+//! and then checking the allowlist (T09). No UI or Tauri concerns here --
+//! callable identically from a manual or scheduled trigger, which only
+//! ever need an `account_id`.
 //!
 //! Also pauses for human verification (T15): if the site has a
 //! `human_verification` selector confirmed (T12) and it's showing after
@@ -34,6 +35,7 @@ use crate::accounts::{self, AccountsError};
 use crate::allowlist::{self, AllowlistError};
 use crate::automation::{AutomationDriver, AutomationError};
 use crate::checkin_steps::{self, CheckinStepsError};
+use crate::compliance::{self, ComplianceError};
 use crate::ipc::{CheckinStep, CheckinStepAction};
 use crate::selectors::{self, SelectorsError, HUMAN_VERIFICATION_KIND};
 use crate::sites::{self, SitesError};
@@ -117,6 +119,10 @@ pub struct RunResult {
 
 #[derive(Debug)]
 pub enum DriverError {
+    /// `ensure_not_prohibited` rejected the site (T26): checked before
+    /// `NotAllowlisted`, since a compliance-prohibited site is blocked
+    /// regardless of its allowlist entry.
+    ComplianceProhibited,
     /// `ensure_allowed` rejected the site: no browser action was attempted.
     NotAllowlisted,
     /// The account (and therefore its site) doesn't exist.
@@ -134,6 +140,7 @@ pub enum DriverError {
 impl std::fmt::Display for DriverError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            DriverError::ComplianceProhibited => write!(f, "this site prohibits automation; please check in manually"),
             DriverError::NotAllowlisted => write!(f, "this site is not on the allowlist; automation is blocked"),
             DriverError::AccountNotFound => write!(f, "account not found"),
             DriverError::SiteNotFound => write!(f, "site not found"),
@@ -146,6 +153,15 @@ impl std::fmt::Display for DriverError {
 }
 
 impl std::error::Error for DriverError {}
+
+impl From<ComplianceError> for DriverError {
+    fn from(e: ComplianceError) -> Self {
+        match e {
+            ComplianceError::Prohibited => DriverError::ComplianceProhibited,
+            ComplianceError::Db(e) => DriverError::Db(e.to_string()),
+        }
+    }
+}
 
 impl From<AllowlistError> for DriverError {
     fn from(e: AllowlistError) -> Self {
@@ -341,6 +357,10 @@ pub(crate) struct RunSetup {
 pub(crate) fn prepare_run(conn: &Connection, account_id: i32) -> Result<RunSetup, DriverError> {
     let account = accounts::get_account(conn, account_id)?.ok_or(DriverError::AccountNotFound)?;
 
+    // T26: checked before the allowlist, per the task's own hint -- a
+    // compliance-prohibited site is blocked regardless of its allowlist
+    // entry.
+    compliance::ensure_not_prohibited(conn, account.site_id)?;
     allowlist::ensure_allowed(conn, account.site_id)?;
 
     let site = sites::get_site(conn, account.site_id)?.ok_or(DriverError::SiteNotFound)?;
@@ -560,6 +580,28 @@ mod tests {
             .unwrap_err();
 
         assert!(matches!(err, DriverError::NotAllowlisted));
+        assert!(
+            driver.calls.is_empty(),
+            "no browser action should have been attempted, got {:?}",
+            driver.calls
+        );
+    }
+
+    /// T26, AC-1: a compliance-prohibited site never triggers the driver,
+    /// even if it's also allowlisted and fully configured -- the flag
+    /// wins regardless.
+    #[tokio::test]
+    async fn refuses_a_compliance_prohibited_site_before_any_browser_action() {
+        let conn = open_and_migrate(":memory:").unwrap();
+        let (site_id, account_id) = fully_configured_site(&conn);
+        crate::compliance::set_compliance_flag(&conn, site_id, true).unwrap();
+
+        let mut driver = FakeDriver::default();
+        let err = run_checkin(&conn, &mut driver, account_id, Duration::from_secs(1), |_phase| {})
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, DriverError::ComplianceProhibited));
         assert!(
             driver.calls.is_empty(),
             "no browser action should have been attempted, got {:?}",

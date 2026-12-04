@@ -8,11 +8,12 @@
 use aergia_core::automation::ChromiumoxideDriver;
 use aergia_core::ipc::{
     validate_add_site, validate_account_id, validate_configure_login_workflow, validate_create_account,
-    validate_create_schedule, validate_save_checkin_steps, validate_set_allowlist_entry, AccountSummary,
-    AddSiteInput, AllowlistEntryView, CheckinStep, ConfigureLoginWorkflowInput, CreateAccountInput,
+    validate_create_schedule, validate_save_checkin_steps, validate_set_allowlist_entry,
+    validate_set_compliance_flag, AccountSummary, AddSiteInput, AllowlistEntryView, CheckinStep,
+    ComplianceFlagView, ComplianceReminderEvent, ConfigureLoginWorkflowInput, CreateAccountInput,
     CreateScheduleInput, LoginConfigView, LoginReadinessView, RunProgressEvent, RunView,
     SaveCheckinStepsInput, ScheduleMissedEvent, ScheduleView, SelectorView, SetAllowlistEntryInput,
-    SiteSummary,
+    SetComplianceFlagInput, SiteSummary,
 };
 use tauri::Emitter;
 
@@ -207,6 +208,27 @@ pub fn set_allowlist_entry(
         .map_err(|e| e.to_string())
 }
 
+/// T26: independent of [`list_allowlist`] -- see
+/// `contracts/compliance/v1.md`.
+#[tauri::command]
+#[tracing::instrument(skip(db))]
+pub fn list_compliance_flags(db: tauri::State<AppDb>) -> Result<Vec<ComplianceFlagView>, String> {
+    let conn = db.0.lock().unwrap();
+    aergia_core::compliance::list_compliance_flags(&conn).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+#[tracing::instrument(skip(db))]
+pub fn set_compliance_flag(
+    input: SetComplianceFlagInput,
+    db: tauri::State<AppDb>,
+) -> Result<ComplianceFlagView, String> {
+    validate_set_compliance_flag(&input)?;
+    let conn = db.0.lock().unwrap();
+    aergia_core::compliance::set_compliance_flag(&conn, input.site_id, input.prohibited)
+        .map_err(|e| e.to_string())
+}
+
 /// Every IANA timezone name the user can pick when creating a schedule
 /// (T24, AC-1): the same set `aergia_core::scheduler::decide` accepts, so
 /// there's nothing a user could select here that the scheduler would
@@ -242,12 +264,27 @@ pub fn create_schedule(input: CreateScheduleInput, db: tauri::State<AppDb>) -> R
 /// automation failure is still returned as `Ok(RunView)` with
 /// `status: "failed"` (AC-4) -- `Err` here is reserved for this command's
 /// own plumbing (opening the database, launching the browser).
+///
+/// T26, AC-1/AC-4: a compliance-prohibited site is checked -- and, if
+/// flagged, recorded as a failed run explaining why -- *before* the
+/// browser is even launched below. `aergia_core::runs::run_workflow`
+/// would also catch this (via `driver::prepare_run`), but only after
+/// `ChromiumoxideDriver::launch()` already ran, which is too late to
+/// satisfy "never triggers the browser driver."
 #[tauri::command]
 #[tracing::instrument(skip(app))]
 pub async fn trigger_run(account_id: i32, app: tauri::AppHandle) -> Result<RunView, String> {
     validate_account_id(account_id)?;
 
     let conn = open_dedicated_connection()?;
+
+    if let Some(account) = aergia_core::accounts::get_account(&conn, account_id).map_err(|e| e.to_string())? {
+        if aergia_core::compliance::is_prohibited(&conn, account.site_id).map_err(|e| e.to_string())? {
+            return aergia_core::runs::record_compliance_block(&conn, account_id, "manual")
+                .map_err(|e| e.to_string());
+        }
+    }
+
     let mut driver = ChromiumoxideDriver::launch().await.map_err(|e| e.to_string())?;
 
     let (_conn, run) = aergia_core::runs::run_workflow(
@@ -340,6 +377,38 @@ pub async fn run_scheduler_tick(
             }
             aergia_core::scheduler::ScheduleDecision::Fire => {
                 let account_id = schedule.account_id;
+
+                // T26, AC-1/AC-2: a compliance-prohibited site's schedule
+                // never launches the browser -- it gets a visible
+                // reminder event instead, the same lightweight style as
+                // the `Missed` arm above (no `runs` row).
+                let site_id = match aergia_core::accounts::get_account(&conn, account_id) {
+                    Ok(Some(acc)) => acc.site_id,
+                    Ok(None) => {
+                        tracing::error!(account_id, "scheduler tick: account not found");
+                        continue;
+                    }
+                    Err(e) => {
+                        tracing::error!(account_id, "scheduler tick: failed to look up account: {e}");
+                        continue;
+                    }
+                };
+                match aergia_core::compliance::is_prohibited(&conn, site_id) {
+                    Ok(true) => {
+                        tracing::warn!(
+                            account_id,
+                            "scheduled run blocked -- this site is flagged as prohibiting automation"
+                        );
+                        let _ = app.emit("compliance_reminder", ComplianceReminderEvent { account_id });
+                        continue;
+                    }
+                    Ok(false) => {}
+                    Err(e) => {
+                        tracing::error!(account_id, "scheduler tick: failed to check compliance flag: {e}");
+                        continue;
+                    }
+                }
+
                 let mut driver = match ChromiumoxideDriver::launch().await {
                     Ok(d) => d,
                     Err(e) => {
