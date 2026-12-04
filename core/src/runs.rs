@@ -194,6 +194,16 @@ pub fn record_compliance_block(conn: &Connection, account_id: i32, trigger: &str
 /// finalize the run row), and that's only safe for this function's own
 /// `Future` to be `Send` if nothing borrowed from `conn` is itself part of
 /// that `.await`'s state.
+///
+/// T28: the `fields(run_id)` span this is instrumented with is entered for
+/// this whole `async fn` body, including every `.await` inside it --
+/// `#[tracing::instrument]` keeps a span entered correctly across
+/// suspension points, which is why this is the one place a `run_id` needs
+/// to be minted and recorded for every nested event (including ones
+/// emitted from the separate `driver::execute_run` this calls into) to
+/// automatically carry it, with no extra plumbing at each call site. See
+/// `contracts/runs/v3.md`.
+#[tracing::instrument(skip(conn, driver, on_phase), fields(run_id))]
 pub async fn run_workflow<D: AutomationDriver, F: FnMut(RunPhase) + Send>(
     conn: Connection,
     driver: &mut D,
@@ -203,6 +213,8 @@ pub async fn run_workflow<D: AutomationDriver, F: FnMut(RunPhase) + Send>(
     on_phase: F,
 ) -> Result<(Connection, RunView), RunsError> {
     let run_id = insert_run(&conn, account_id, trigger)?;
+    tracing::Span::current().record("run_id", run_id);
+    tracing::info!("run started");
 
     let result = match driver::prepare_run(&conn, account_id) {
         Ok(setup) => driver::execute_run(driver, setup, human_verification_timeout, on_phase).await,
@@ -214,6 +226,7 @@ pub async fn run_workflow<D: AutomationDriver, F: FnMut(RunPhase) + Send>(
         Err(e) => ("failed", false, e.to_string()),
     };
     finalize_run(&conn, run_id, status, verified, &detail)?;
+    tracing::info!(status, verified, "run finished");
 
     let view = get_run(&conn, run_id)?
         .ok_or_else(|| RunsError::Db("run row vanished immediately after finalizing".to_string()))?;
@@ -408,6 +421,69 @@ mod tests {
         let history = list_run_history_page(&conn, None, None, 10, 0).unwrap();
         assert_eq!(history.len(), 1);
         assert_eq!(history[0].account_id, account_id);
+    }
+
+    /// Writes into a shared in-memory buffer instead of stdout/a file, so a
+    /// test can assert on exactly what a subscriber formatted (T28).
+    #[derive(Clone, Default)]
+    struct SharedBuf(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for SharedBuf {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for SharedBuf {
+        type Writer = SharedBuf;
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    /// T28, AC-1/AC-2: every nested event `run_workflow` causes (including
+    /// ones from the separate `driver::execute_run`/`perform_checkin_action`
+    /// functions it calls into) carries the same `run_id` the caller gets
+    /// back, and the login secret never appears anywhere in the formatted
+    /// output -- checked against the credential `fully_configured_site`
+    /// actually uses, not just an assertion that logging code "looks" safe.
+    #[tokio::test]
+    async fn every_nested_event_shares_the_run_id_and_never_logs_the_secret() {
+        let conn = open_and_migrate(":memory:").unwrap();
+        let account_id = fully_configured_site(&conn);
+        let mut driver = RecordsStatusOnClick { inner: FakeDriver::default(), clicked: false };
+
+        let buf = SharedBuf::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(buf.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::DEBUG)
+            .finish();
+
+        let run = {
+            let _guard = tracing::subscriber::set_default(subscriber);
+            let (_conn, run) =
+                run_workflow(conn, &mut driver, account_id, "manual", Duration::from_secs(1), |_phase| {})
+                    .await
+                    .unwrap();
+            run
+        };
+
+        let output = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        assert_eq!(run.status, "succeeded");
+        let tag = format!("run_id={}", run.id);
+        assert!(
+            output.matches(&tag).count() >= 3,
+            "expected the same run_id to tag several nested events (navigate/fill/click/etc.), got:\n{output}"
+        );
+        assert!(
+            !output.contains("hunter2-correct"),
+            "the plaintext secret must never appear in the log output:\n{output}"
+        );
     }
 
     #[tokio::test]
