@@ -1,5 +1,5 @@
 //! Browser Automation Driver core (documented at
-//! `contracts/browser-driver/v7.md`): given an account, drives the
+//! `contracts/browser-driver/v8.md`): given an account, drives the
 //! installed browser (T07) through the login + check-in flow using that
 //! account's site's confirmed selectors (T12) and decrypted credentials
 //! (T10), after first checking the site isn't compliance-prohibited (T26)
@@ -26,6 +26,15 @@
 //! callback, called with a [`RunPhase`] every time the run moves to a new
 //! coarse stage, so a caller (e.g. the manual/scheduled trigger in
 //! `crate::runs`) can show live status without polling anything.
+//!
+//! And emits a detailed audit trail (T28): [`execute_run`] logs an
+//! `info`-level event at each step (navigate, fill a selector, click,
+//! pause/resume for human verification, perform the check-in action, the
+//! final outcome) and a `debug`-level event for the `checkin_status` text
+//! read before/after acting -- every nested event here is automatically
+//! tagged with the calling `crate::runs::run_workflow`'s `run_id` span, and
+//! a `fill` call never logs its value, whether that's a login secret or a
+//! custom check-in step's text.
 
 use std::time::Duration;
 
@@ -256,13 +265,23 @@ pub fn verify_checkin(status_text: &str) -> bool {
 /// only performs the action, never reads the result.
 async fn perform_checkin_action<D: AutomationDriver>(driver: &mut D, setup: &RunSetup) -> Result<(), DriverError> {
     if setup.checkin_steps.is_empty() {
+        tracing::info!(selector = %setup.status_selector, "performing check-in action: default click (no custom steps saved)");
         driver.click(&setup.status_selector).await?;
         return Ok(());
     }
-    for step in &setup.checkin_steps {
+    // T28, AC-2: logs the selector and action kind only, never a Fill
+    // step's value -- that value is user-authored page content, not a
+    // credential, but there's no reason to treat it differently from one.
+    for (index, step) in setup.checkin_steps.iter().enumerate() {
         match step.action {
-            CheckinStepAction::Click => driver.click(&step.selector).await?,
-            CheckinStepAction::Fill => driver.fill(&step.selector, step.value.as_deref().unwrap_or("")).await?,
+            CheckinStepAction::Click => {
+                tracing::info!(step = index, selector = %step.selector, action = "click", "performing check-in action: custom step");
+                driver.click(&step.selector).await?
+            }
+            CheckinStepAction::Fill => {
+                tracing::info!(step = index, selector = %step.selector, action = "fill", "performing check-in action: custom step");
+                driver.fill(&step.selector, step.value.as_deref().unwrap_or("")).await?
+            }
         }
     }
     Ok(())
@@ -401,12 +420,21 @@ pub(crate) async fn execute_run<D: AutomationDriver, F: FnMut(RunPhase) + Send>(
     mut on_phase: F,
 ) -> Result<RunResult, DriverError> {
     on_phase(RunPhase::Running);
+    tracing::info!(url = %setup.site_base_url, "navigating to site");
     driver.navigate(&setup.site_base_url).await?;
+    // T28, AC-2: every `fill` call below logs only the selector it's
+    // filling, never the value -- true for the login secret here and for
+    // every custom check-in step's `Fill` value in `perform_checkin_action`,
+    // uniformly, rather than special-casing which values count as
+    // "credentials."
+    tracing::info!(selector = %setup.username_selector, "filling login username");
     driver.fill(&setup.username_selector, &setup.username).await?;
+    tracing::info!(selector = %setup.password_selector, "filling login password");
     driver.fill(&setup.password_selector, &setup.secret).await?;
     // `setup.secret` is never used again after this point and is dropped at
     // the end of this function's scope -- it is not cached or logged
     // anywhere.
+    tracing::info!(selector = %setup.submit_selector, "submitting login form");
     driver.click(&setup.submit_selector).await?;
 
     if let Some(selector) = &setup.human_verification_selector {
@@ -418,6 +446,7 @@ pub(crate) async fn execute_run<D: AutomationDriver, F: FnMut(RunPhase) + Send>(
             on_phase(RunPhase::Paused);
             let cleared = wait_for_human_verification_to_clear(driver, selector, human_verification_timeout).await;
             if !cleared {
+                tracing::warn!("human verification did not clear before the timeout; giving up as AwaitingHuman");
                 return Ok(RunResult {
                     outcome: RunOutcome::AwaitingHuman,
                     message: "paused for human verification (CAPTCHA/OTP/MFA); timed out waiting for it to clear"
@@ -425,6 +454,7 @@ pub(crate) async fn execute_run<D: AutomationDriver, F: FnMut(RunPhase) + Send>(
                     checkin_status_text: None,
                 });
             }
+            tracing::info!("human verification cleared; resuming");
             on_phase(RunPhase::Running);
         }
     }
@@ -436,7 +466,13 @@ pub(crate) async fn execute_run<D: AutomationDriver, F: FnMut(RunPhase) + Send>(
     // after the check-in click, against the same selector.
     on_phase(RunPhase::Checking);
     let pre_check_status_text = driver.read_text(&setup.status_selector).await?;
+    // debug, not info: this is the live checkin_status element's own short
+    // text (never a full page dump, AC-2), but still finer-grained page
+    // state than the step narrative above -- visible once AERGIA_LOG=debug
+    // is set, without any code change (AC-4).
+    tracing::debug!(status_text = %pre_check_status_text, "read checkin_status before acting");
     if verify_checkin(&pre_check_status_text) {
+        tracing::info!("attendance already recorded for today; skipping the check-in action");
         return Ok(RunResult {
             outcome: RunOutcome::SkippedDuplicate,
             message: format!(
@@ -449,15 +485,18 @@ pub(crate) async fn execute_run<D: AutomationDriver, F: FnMut(RunPhase) + Send>(
     on_phase(RunPhase::Running);
     perform_checkin_action(driver, &setup).await?;
     let checkin_status_text = driver.read_text(&setup.status_selector).await?;
+    tracing::debug!(status_text = %checkin_status_text, "read checkin_status after acting");
     on_phase(RunPhase::Verified);
 
     if verify_checkin(&checkin_status_text) {
+        tracing::info!("check-in verified as succeeded");
         Ok(RunResult {
             outcome: RunOutcome::Succeeded,
             message: "login and check-in action completed".to_string(),
             checkin_status_text: Some(checkin_status_text),
         })
     } else {
+        tracing::warn!("check-in was attempted, but the page gave no confirmation signal");
         Ok(RunResult {
             outcome: RunOutcome::Unverified,
             message: "check-in was attempted, but the page gave no confirmation signal; not reporting this as a success"
