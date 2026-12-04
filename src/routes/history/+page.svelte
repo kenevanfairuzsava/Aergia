@@ -1,5 +1,6 @@
 <script lang="ts">
   import { invoke } from "@tauri-apps/api/core";
+  import { save } from "@tauri-apps/plugin-dialog";
   import type { SiteSummary } from "$lib/bindings/SiteSummary";
   import type { RunView } from "$lib/bindings/RunView";
   import type { AccountSummary } from "$lib/bindings/AccountSummary";
@@ -27,6 +28,18 @@
   let hasMore = $state(true);
   let loading = $state(false);
   let loadError = $state("");
+
+  // T29: the export date range, defaulting to the last 30 days so a
+  // first-time export doesn't require the user to pick dates just to
+  // try it.
+  function isoDate(d: Date): string {
+    return d.toISOString().slice(0, 10);
+  }
+  let exportStartDate = $state(isoDate(new Date(Date.now() - 30 * 24 * 60 * 60 * 1000)));
+  let exportEndDate = $state(isoDate(new Date()));
+  let exporting = $state(false);
+  let exportError = $state("");
+  let exportedPath = $state("");
 
   function siteName(siteId: number): string {
     return sites.find((s) => s.id === siteId)?.name ?? `#${siteId}`;
@@ -58,6 +71,36 @@
 
   function applyFilters() {
     loadPage(true);
+  }
+
+  // T29, AC-1/AC-3: export the current site filter (or every site) over
+  // the chosen date range to a CSV the user picks the destination for.
+  async function exportReport() {
+    exporting = true;
+    exportError = "";
+    exportedPath = "";
+    try {
+      const defaultName =
+        selectedSiteId === "all"
+          ? `attendance-${exportStartDate}-to-${exportEndDate}.csv`
+          : `attendance-${siteName(selectedSiteId)}-${exportStartDate}-to-${exportEndDate}.csv`;
+      const path = await save({
+        defaultPath: defaultName,
+        filters: [{ name: "CSV", extensions: ["csv"] }],
+      });
+      if (path === null) return; // user cancelled the dialog
+      await invoke("export_attendance_report", {
+        siteId: selectedSiteId === "all" ? null : selectedSiteId,
+        startDate: exportStartDate,
+        endDate: exportEndDate,
+        path,
+      });
+      exportedPath = path;
+    } catch (err) {
+      exportError = String(err);
+    } finally {
+      exporting = false;
+    }
   }
 
   // T30, AC-2: if a profile is active, start scoped to its site instead
@@ -99,6 +142,27 @@
     </select>
   </label>
 </div>
+
+<div class="export-bar">
+  <label>
+    From
+    <input type="date" bind:value={exportStartDate} />
+  </label>
+  <label>
+    To
+    <input type="date" bind:value={exportEndDate} />
+  </label>
+  <button onclick={exportReport} disabled={exporting}>
+    {exporting ? "Exporting…" : "Export attendance report"}
+  </button>
+  {#if exportedPath}
+    <span class="export-success">Saved to {exportedPath}</span>
+  {/if}
+</div>
+
+{#if exportError}
+  <p class="error">{exportError}</p>
+{/if}
 
 {#if loadError}
   <p class="error">{loadError}</p>
@@ -143,6 +207,30 @@
     gap: var(--space-1);
     font-size: 0.9em;
     color: var(--color-text-muted);
+  }
+
+  .export-bar {
+    display: flex;
+    align-items: flex-end;
+    gap: var(--space-3);
+    margin-bottom: var(--space-3);
+  }
+
+  .export-bar label {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-1);
+    font-size: 0.9em;
+    color: var(--color-text-muted);
+  }
+
+  .export-bar button {
+    margin-top: 0;
+  }
+
+  .export-success {
+    font-size: 0.9em;
+    color: var(--color-accent);
   }
 
   .error {
@@ -216,6 +304,7 @@
   }
 
   select,
+  input[type="date"],
   button {
     border-radius: var(--radius-sm);
     border: 1px solid var(--color-border);
