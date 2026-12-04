@@ -1,2 +1,230 @@
+<script lang="ts">
+  import { invoke } from "@tauri-apps/api/core";
+  import type { SiteSummary } from "$lib/bindings/SiteSummary";
+  import type { RunView } from "$lib/bindings/RunView";
+
+  // Every `runs.status` value the schema allows (core/migrations/0001_init.sql),
+  // paired with a clear label (T27, AC-1) -- not every status every run
+  // can end in can actually still be sitting in the table ('pending' is
+  // never written), but listing it costs nothing and keeps this in sync
+  // with the schema's own CHECK constraint.
+  const STATUS_LABELS: Record<string, string> = {
+    pending: "Pending",
+    running: "Running",
+    succeeded: "Succeeded",
+    failed: "Failed",
+    skipped_duplicate: "Skipped (already checked in)",
+    awaiting_human: "Awaiting human verification",
+  };
+
+  const PAGE_SIZE = 20;
+
+  let sites = $state<SiteSummary[]>([]);
+  let selectedSiteId = $state<number | "all">("all");
+  let selectedStatus = $state<string>("all");
+  let runs = $state<RunView[]>([]);
+  let hasMore = $state(true);
+  let loading = $state(false);
+  let loadError = $state("");
+
+  function siteName(siteId: number): string {
+    return sites.find((s) => s.id === siteId)?.name ?? `#${siteId}`;
+  }
+
+  function statusLabel(status: string): string {
+    return STATUS_LABELS[status] ?? status;
+  }
+
+  async function loadPage(reset: boolean) {
+    loading = true;
+    loadError = "";
+    try {
+      const offset = reset ? 0 : runs.length;
+      const page = await invoke<RunView[]>("list_run_history_page", {
+        siteId: selectedSiteId === "all" ? null : selectedSiteId,
+        status: selectedStatus === "all" ? null : selectedStatus,
+        limit: PAGE_SIZE,
+        offset,
+      });
+      runs = reset ? page : [...runs, ...page];
+      hasMore = page.length === PAGE_SIZE;
+    } catch (err) {
+      loadError = String(err);
+    } finally {
+      loading = false;
+    }
+  }
+
+  function applyFilters() {
+    loadPage(true);
+  }
+
+  invoke<SiteSummary[]>("list_sites").then((loaded) => {
+    sites = loaded;
+  });
+  loadPage(true);
+</script>
+
 <h1>History</h1>
-<p>Past attendance runs and their outcomes will be listed here.</p>
+
+<div class="filters">
+  <label>
+    Site
+    <select bind:value={selectedSiteId} onchange={applyFilters}>
+      <option value="all">All sites</option>
+      {#each sites as site (site.id)}
+        <option value={site.id}>{site.name}</option>
+      {/each}
+    </select>
+  </label>
+
+  <label>
+    Outcome
+    <select bind:value={selectedStatus} onchange={applyFilters}>
+      <option value="all">All outcomes</option>
+      {#each Object.entries(STATUS_LABELS) as [value, label] (value)}
+        <option {value}>{label}</option>
+      {/each}
+    </select>
+  </label>
+</div>
+
+{#if loadError}
+  <p class="error">{loadError}</p>
+{/if}
+
+<ul class="run-list">
+  {#each runs as run (run.id)}
+    <li class="run status-{run.status}">
+      <div class="run-header">
+        <span class="run-site">{siteName(run.site_id)}</span>
+        <span class="run-status">{statusLabel(run.status)}</span>
+        <span class="run-trigger">({run.trigger})</span>
+        <span class="run-time">{run.started_at}</span>
+      </div>
+      {#if run.detail}
+        <p class="run-detail">{run.detail}</p>
+      {/if}
+    </li>
+  {/each}
+</ul>
+
+{#if !loading && runs.length === 0}
+  <p class="empty">No runs match these filters yet.</p>
+{/if}
+
+{#if hasMore}
+  <button onclick={() => loadPage(false)} disabled={loading}>
+    {loading ? "Loading…" : "Load more"}
+  </button>
+{/if}
+
+<style>
+  .filters {
+    display: flex;
+    gap: var(--space-4);
+    margin-bottom: var(--space-3);
+  }
+
+  .filters label {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-1);
+    font-size: 0.9em;
+    color: var(--color-text-muted);
+  }
+
+  .error {
+    color: var(--color-danger);
+  }
+
+  .empty {
+    color: var(--color-text-muted);
+  }
+
+  .run-list {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-2);
+  }
+
+  .run {
+    border: 1px solid var(--color-border);
+    border-radius: var(--radius-sm);
+    padding: var(--space-2) var(--space-3);
+    background-color: var(--color-surface);
+  }
+
+  .run-header {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+    font-size: 0.95em;
+  }
+
+  .run-site {
+    font-weight: 600;
+  }
+
+  .run-status {
+    font-weight: 600;
+  }
+
+  .run.status-failed .run-status,
+  .run.status-awaiting_human .run-status {
+    color: var(--color-danger);
+  }
+
+  .run.status-succeeded .run-status {
+    color: var(--color-accent);
+  }
+
+  .run.status-skipped_duplicate .run-status,
+  .run.status-pending .run-status,
+  .run.status-running .run-status {
+    color: var(--color-text-muted);
+  }
+
+  .run-trigger,
+  .run-time {
+    color: var(--color-text-muted);
+    font-size: 0.9em;
+  }
+
+  .run-time {
+    margin-left: auto;
+  }
+
+  .run-detail {
+    margin: var(--space-1) 0 0;
+    font-size: 0.9em;
+    color: var(--color-text-muted);
+  }
+
+  select,
+  button {
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--color-border);
+    padding: var(--space-2) var(--space-3);
+    font-size: 1em;
+    font-family: inherit;
+    color: var(--color-text);
+    background-color: var(--color-surface);
+  }
+
+  button {
+    cursor: pointer;
+    background-color: var(--color-accent);
+    color: var(--color-surface);
+    border-color: var(--color-accent);
+    margin-top: var(--space-3);
+  }
+
+  button:disabled {
+    cursor: default;
+    opacity: 0.6;
+  }
+</style>

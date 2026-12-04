@@ -65,20 +65,28 @@ fn finalize_run(conn: &Connection, run_id: i32, status: &str, verified: bool, de
     Ok(())
 }
 
+/// Every query here joins `accounts` to resolve `RunView::site_id`
+/// (T27): `runs` itself only ever stores `account_id`.
+const RUN_VIEW_COLUMNS: &str =
+    "r.id, r.account_id, a.site_id, r.trigger, r.status, r.verified, r.detail, r.started_at, r.finished_at";
+
 fn row_to_run_view(row: &Row) -> rusqlite::Result<RunView> {
     Ok(RunView {
         id: row.get(0)?,
         account_id: row.get(1)?,
-        trigger: row.get(2)?,
-        status: row.get(3)?,
-        verified: row.get(4)?,
-        detail: row.get(5)?,
+        site_id: row.get(2)?,
+        trigger: row.get(3)?,
+        status: row.get(4)?,
+        verified: row.get(5)?,
+        detail: row.get(6)?,
+        started_at: row.get(7)?,
+        finished_at: row.get(8)?,
     })
 }
 
 pub fn get_run(conn: &Connection, run_id: i32) -> Result<Option<RunView>, RunsError> {
     conn.query_row(
-        "SELECT id, account_id, trigger, status, verified, detail FROM runs WHERE id = ?1",
+        &format!("SELECT {RUN_VIEW_COLUMNS} FROM runs r JOIN accounts a ON a.id = r.account_id WHERE r.id = ?1"),
         params![run_id],
         row_to_run_view,
     )
@@ -91,11 +99,40 @@ pub fn get_run(conn: &Connection, run_id: i32) -> Result<Option<RunView>, RunsEr
 
 /// Every run recorded for `account_id`, most recent first.
 pub fn list_run_history(conn: &Connection, account_id: i32) -> Result<Vec<RunView>, RunsError> {
-    let mut stmt = conn.prepare(
-        "SELECT id, account_id, trigger, status, verified, detail FROM runs
-         WHERE account_id = ?1 ORDER BY started_at DESC",
-    )?;
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {RUN_VIEW_COLUMNS} FROM runs r JOIN accounts a ON a.id = r.account_id
+         WHERE r.account_id = ?1 ORDER BY r.started_at DESC"
+    ))?;
     let rows = stmt.query_map(params![account_id], row_to_run_view)?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(RunsError::from)
+}
+
+/// The page size `src-tauri/src/commands.rs`'s `list_run_history_page`
+/// command defaults to when the frontend doesn't ask for a different one
+/// (T27): small enough to keep the query cheap no matter how long a site
+/// has been running checkins.
+pub const RUN_HISTORY_DEFAULT_PAGE_SIZE: i64 = 20;
+
+/// A page of run history across every account at `site_id` (or every
+/// site at all, when `site_id` is `None`), most recent first, optionally
+/// narrowed to one `runs.status` value (T27, AC-1/AC-2). `offset` is a
+/// row count, not a page number: a caller keeps paging with
+/// `offset + results.len()`, and knows there's no more once a page comes
+/// back shorter than `limit` -- no `COUNT(*)` needed, per the task's
+/// "keep the query simple" hint.
+pub fn list_run_history_page(
+    conn: &Connection,
+    site_id: Option<i32>,
+    status: Option<&str>,
+    limit: i64,
+    offset: i64,
+) -> Result<Vec<RunView>, RunsError> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {RUN_VIEW_COLUMNS} FROM runs r JOIN accounts a ON a.id = r.account_id
+         WHERE (?1 IS NULL OR a.site_id = ?1) AND (?2 IS NULL OR r.status = ?2)
+         ORDER BY r.started_at DESC, r.id DESC LIMIT ?3 OFFSET ?4"
+    ))?;
+    let rows = stmt.query_map(params![site_id, status, limit, offset], row_to_run_view)?;
     rows.collect::<Result<Vec<_>, _>>().map_err(RunsError::from)
 }
 
@@ -300,6 +337,77 @@ mod tests {
         assert!(!run.verified);
         assert_eq!(run.trigger, "manual");
         assert!(run.detail.as_deref().unwrap_or("").contains("prohibits automation"));
+    }
+
+    #[test]
+    fn history_page_filters_by_site_and_by_status() {
+        let conn = open_and_migrate(":memory:").unwrap();
+        let account_a = fully_configured_site(&conn);
+        let site_b = crate::sites::insert_site(&conn, "Lainnya", "https://lainnya.example.com").unwrap();
+        allowlist::set_allowlist_entry(&conn, site_b.id, true).unwrap();
+        let account_b = accounts::create_account(&conn, site_b.id, "Utama", "bob", "hunter2-correct").unwrap().id;
+
+        record_compliance_block(&conn, account_a, "manual").unwrap(); // status "failed", site A
+        record_compliance_block(&conn, account_b, "manual").unwrap(); // status "failed", site B
+
+        // No filters: both.
+        let all = list_run_history_page(&conn, None, None, 10, 0).unwrap();
+        assert_eq!(all.len(), 2);
+
+        // Site A only.
+        let site_a_id = all.iter().find(|r| r.account_id == account_a).unwrap().site_id;
+        let site_a_runs = list_run_history_page(&conn, Some(site_a_id), None, 10, 0).unwrap();
+        assert_eq!(site_a_runs.len(), 1);
+        assert_eq!(site_a_runs[0].account_id, account_a);
+
+        // Status filter that matches nothing.
+        let succeeded_only = list_run_history_page(&conn, None, Some("succeeded"), 10, 0).unwrap();
+        assert!(succeeded_only.is_empty());
+
+        // Status filter that matches both.
+        let failed_only = list_run_history_page(&conn, None, Some("failed"), 10, 0).unwrap();
+        assert_eq!(failed_only.len(), 2);
+    }
+
+    #[test]
+    fn history_page_pages_through_results_with_limit_and_offset() {
+        let conn = open_and_migrate(":memory:").unwrap();
+        let account_id = fully_configured_site(&conn);
+        for _ in 0..5 {
+            record_compliance_block(&conn, account_id, "manual").unwrap();
+        }
+
+        let first_page = list_run_history_page(&conn, None, None, 2, 0).unwrap();
+        let second_page = list_run_history_page(&conn, None, None, 2, 2).unwrap();
+        let third_page = list_run_history_page(&conn, None, None, 2, 4).unwrap();
+
+        assert_eq!(first_page.len(), 2);
+        assert_eq!(second_page.len(), 2);
+        assert_eq!(third_page.len(), 1, "a page shorter than the limit means there's no more");
+        let ids: Vec<i32> =
+            first_page.iter().chain(&second_page).chain(&third_page).map(|r| r.id).collect();
+        assert_eq!(ids.len(), 5, "no run repeated or skipped across pages");
+    }
+
+    /// T27, AC-4: history is read from the same persisted SQLite file a
+    /// real app restart would reopen -- nothing cached in memory.
+    #[test]
+    fn history_survives_a_simulated_app_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("aergia.sqlite3");
+        let path_str = path.to_str().unwrap();
+
+        let account_id;
+        {
+            let conn = open_and_migrate(path_str).unwrap();
+            account_id = fully_configured_site(&conn);
+            record_compliance_block(&conn, account_id, "manual").unwrap();
+        } // connection dropped, simulating the app closing
+
+        let conn = open_and_migrate(path_str).unwrap(); // simulating the app reopening
+        let history = list_run_history_page(&conn, None, None, 10, 0).unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].account_id, account_id);
     }
 
     #[tokio::test]

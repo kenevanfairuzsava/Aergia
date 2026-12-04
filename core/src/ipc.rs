@@ -78,6 +78,9 @@ pub struct CreateScheduleInput {
 pub struct RunView {
     pub id: i32,
     pub account_id: i32,
+    /// The account's site (T27): always resolved by joining `accounts`,
+    /// never read from `runs` itself, which doesn't carry it.
+    pub site_id: i32,
     pub trigger: String,
     pub status: String,
     pub verified: bool,
@@ -85,6 +88,11 @@ pub struct RunView {
     /// setup/automation error's text) -- `None` only for rows a pre-T18
     /// mock ever produced, never for a real one (T18).
     pub detail: Option<String>,
+    /// `runs.started_at`, RFC 3339 text (T27, AC-1: history is shown
+    /// reverse-chronologically by this).
+    pub started_at: String,
+    /// `runs.finished_at` -- `None` while a run is still `'running'`.
+    pub finished_at: Option<String>,
 }
 
 /// Payload for the `run_progress` Tauri event (T18, AC-2): emitted once per
