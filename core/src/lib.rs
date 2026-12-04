@@ -9,6 +9,7 @@ pub mod compliance;
 pub mod credential;
 pub mod db;
 pub mod driver;
+pub mod export;
 pub mod ipc;
 pub mod logging;
 pub mod login_config;

@@ -425,6 +425,29 @@ pub fn list_run_history_page(
         .map_err(|e| e.to_string())
 }
 
+/// Export Attendance Report (T29): queries the date-ranged history
+/// (AC-1/AC-3: `site_id: None` means every site), builds the CSV in Rust
+/// (AC-2: site/timestamp/outcome columns; AC-4: `build_attendance_csv`
+/// never touches `accounts`, so nothing it builds from could ever carry
+/// a credential), and writes it to `path` -- the destination the
+/// frontend already obtained via `tauri-plugin-dialog`'s save dialog.
+#[tauri::command]
+#[tracing::instrument]
+pub fn export_attendance_report(
+    site_id: Option<i32>,
+    start_date: String,
+    end_date: String,
+    path: String,
+) -> Result<(), String> {
+    let conn = open_dedicated_connection()?;
+    let rows = aergia_core::runs::list_run_history_range(&conn, site_id, &start_date, &end_date)
+        .map_err(|e| e.to_string())?;
+    let sites = aergia_core::sites::list_sites(&conn).map_err(|e| e.to_string())?;
+    let site_names = sites.into_iter().map(|s| (s.id, s.name)).collect();
+    let csv = aergia_core::export::build_attendance_csv(&rows, &site_names);
+    std::fs::write(&path, csv).map_err(|e| e.to_string())
+}
+
 /// One scheduler tick (T19): checks every enabled schedule and either
 /// fires it (reusing `trigger_run`'s same `run_workflow`, with
 /// `trigger: "scheduled"`) or reports a miss, via `run_progress` /

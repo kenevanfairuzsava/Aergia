@@ -18,6 +18,7 @@ pub fn run() {
 
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_dialog::init())
         .manage(AppDb(Mutex::new(db_connection)))
         .manage(PickerSession::default())
         .setup(|app| {
@@ -66,6 +67,7 @@ pub fn run() {
             commands::dry_run_test,
             commands::list_run_history,
             commands::list_run_history_page,
+            commands::export_attendance_report,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

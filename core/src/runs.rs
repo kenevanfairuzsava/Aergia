@@ -150,6 +150,28 @@ pub fn list_run_history_page(
     rows.collect::<Result<Vec<_>, _>>().map_err(RunsError::from)
 }
 
+/// Every run for `site_id` (or every site, when `None`) whose
+/// `started_at` date falls within `[start_date, end_date]`, inclusive on
+/// both ends, oldest first -- the Export Attendance Report feature's
+/// query (T29, AC-1/AC-3). `start_date`/`end_date` are plain `YYYY-MM-DD`
+/// text; compared against `DATE(r.started_at)` rather than the full
+/// timestamp so a run's time-of-day never excludes it from either
+/// boundary date.
+pub fn list_run_history_range(
+    conn: &Connection,
+    site_id: Option<i32>,
+    start_date: &str,
+    end_date: &str,
+) -> Result<Vec<RunView>, RunsError> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {RUN_VIEW_COLUMNS} FROM runs r JOIN accounts a ON a.id = r.account_id
+         WHERE (?1 IS NULL OR a.site_id = ?1) AND DATE(r.started_at) BETWEEN ?2 AND ?3
+         ORDER BY r.started_at ASC, r.id ASC"
+    ))?;
+    let rows = stmt.query_map(params![site_id, start_date, end_date], row_to_run_view)?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(RunsError::from)
+}
+
 /// The `started_at` of the most recent `'scheduled'`-trigger run recorded
 /// for `account_id`, if any -- what `crate::scheduler::decide` (T19) uses
 /// to tell "already ran today" apart from "due, or missed." `started_at`
@@ -514,6 +536,42 @@ mod tests {
         let ids: Vec<i32> =
             first_page.iter().chain(&second_page).chain(&third_page).map(|r| r.id).collect();
         assert_eq!(ids.len(), 5, "no run repeated or skipped across pages");
+    }
+
+    /// T29, AC-1/AC-3: the Export Attendance Report feature's query --
+    /// scoped to one site or every site, and to an inclusive date range
+    /// on `started_at`'s date, oldest first.
+    #[test]
+    fn history_range_filters_by_site_and_by_inclusive_date_range() {
+        let conn = open_and_migrate(":memory:").unwrap();
+        let account_a = fully_configured_site(&conn);
+        let site_b = crate::sites::insert_site(&conn, "Lainnya", "https://lainnya.example.com").unwrap();
+        allowlist::set_allowlist_entry(&conn, site_b.id, true).unwrap();
+        let account_b = accounts::create_account(&conn, site_b.id, "Utama", "bob", "hunter2-correct").unwrap().id;
+
+        let run_a = record_compliance_block(&conn, account_a, "manual").unwrap();
+        let run_b = record_compliance_block(&conn, account_b, "manual").unwrap();
+        conn.execute("UPDATE runs SET started_at = '2026-01-05T08:00:00.000Z' WHERE id = ?1", params![run_a.id])
+            .unwrap();
+        conn.execute("UPDATE runs SET started_at = '2026-02-10T08:00:00.000Z' WHERE id = ?1", params![run_b.id])
+            .unwrap();
+
+        let jan_only = list_run_history_range(&conn, None, "2026-01-01", "2026-01-31").unwrap();
+        assert_eq!(jan_only.len(), 1);
+        assert_eq!(jan_only[0].account_id, account_a);
+
+        let both = list_run_history_range(&conn, None, "2026-01-01", "2026-02-28").unwrap();
+        assert_eq!(both.len(), 2);
+        assert_eq!(both[0].account_id, account_a, "oldest first");
+        assert_eq!(both[1].account_id, account_b);
+
+        let site_b_only = list_run_history_range(&conn, Some(run_b.site_id), "2026-01-01", "2026-02-28").unwrap();
+        assert_eq!(site_b_only.len(), 1);
+        assert_eq!(site_b_only[0].account_id, account_b);
+
+        // The start date itself must be included, not just dates strictly after it.
+        let on_the_boundary = list_run_history_range(&conn, None, "2026-01-05", "2026-01-05").unwrap();
+        assert_eq!(on_the_boundary.len(), 1);
     }
 
     /// T27, AC-4: history is read from the same persisted SQLite file a
