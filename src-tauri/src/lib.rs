@@ -57,6 +57,8 @@ pub fn run() {
             commands::set_allowlist_entry,
             commands::list_compliance_flags,
             commands::set_compliance_flag,
+            commands::list_retry_policies,
+            commands::set_retry_policy,
             commands::list_timezones,
             commands::list_schedules,
             commands::create_schedule,

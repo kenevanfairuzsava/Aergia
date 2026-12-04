@@ -8,10 +8,12 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection, OptionalExtension, Row};
 
+use crate::accounts;
 use crate::automation::AutomationDriver;
 use crate::compliance::ComplianceError;
 use crate::driver::{self, RunOutcome, RunPhase};
 use crate::ipc::RunView;
+use crate::retry_policy;
 
 #[derive(Debug)]
 pub enum RunsError {
@@ -30,6 +32,18 @@ impl std::error::Error for RunsError {}
 
 impl From<rusqlite::Error> for RunsError {
     fn from(e: rusqlite::Error) -> Self {
+        RunsError::Db(e.to_string())
+    }
+}
+
+impl From<accounts::AccountsError> for RunsError {
+    fn from(e: accounts::AccountsError) -> Self {
+        RunsError::Db(e.to_string())
+    }
+}
+
+impl From<retry_policy::RetryPolicyError> for RunsError {
+    fn from(e: retry_policy::RetryPolicyError) -> Self {
         RunsError::Db(e.to_string())
     }
 }
@@ -227,6 +241,77 @@ pub async fn run_workflow<D: AutomationDriver, F: FnMut(RunPhase) + Send>(
     };
     finalize_run(&conn, run_id, status, verified, &detail)?;
     tracing::info!(status, verified, "run finished");
+
+    let view = get_run(&conn, run_id)?
+        .ok_or_else(|| RunsError::Db("run row vanished immediately after finalizing".to_string()))?;
+    Ok((conn, view))
+}
+
+/// T25: like [`run_workflow`], but for the scheduler's `Fire` path only
+/// (manual/dry runs stay single-attempt) -- retries a failed attempt up
+/// to the account's site's configured [`retry_policy::get_retry_policy`]
+/// `max_retries`, waiting `retry_delay_seconds` between attempts, but
+/// only when the failure is [`driver::DriverError::is_retryable`] (AC-1):
+/// a policy/configuration failure (AC-2, e.g. not allowlisted) or an
+/// `Ok` outcome that just wasn't verified never retries, since neither is
+/// a transient driver error at all. Every attempt is appended to the
+/// same run row's `detail` (AC-3) rather than creating a separate row
+/// per attempt. See `contracts/runs/v5.md`.
+#[tracing::instrument(skip(conn, driver, on_phase), fields(run_id))]
+pub async fn run_workflow_with_retry<D: AutomationDriver, F: FnMut(RunPhase) + Send>(
+    conn: Connection,
+    driver: &mut D,
+    account_id: i32,
+    trigger: &str,
+    human_verification_timeout: Duration,
+    mut on_phase: F,
+) -> Result<(Connection, RunView), RunsError> {
+    let run_id = insert_run(&conn, account_id, trigger)?;
+    tracing::Span::current().record("run_id", run_id);
+    tracing::info!("run started");
+
+    let (max_retries, retry_delay_seconds) = match accounts::get_account(&conn, account_id)? {
+        Some(account) => {
+            let policy = retry_policy::get_retry_policy(&conn, account.site_id)?;
+            (policy.max_retries, policy.retry_delay_seconds)
+        }
+        None => (retry_policy::DEFAULT_MAX_RETRIES, retry_policy::DEFAULT_RETRY_DELAY_SECONDS),
+    };
+
+    let mut attempt_log = Vec::new();
+    let mut attempt = 0;
+    let result = loop {
+        attempt += 1;
+        let outcome = match driver::prepare_run(&conn, account_id) {
+            Ok(setup) => driver::execute_run(driver, setup, human_verification_timeout, &mut on_phase).await,
+            Err(e) => Err(e),
+        };
+        match outcome {
+            Ok(r) => {
+                attempt_log.push(format!("attempt {attempt}: {}", r.message));
+                break Ok(r);
+            }
+            Err(e) => {
+                attempt_log.push(format!("attempt {attempt}: {e}"));
+                if e.is_retryable() && attempt <= max_retries {
+                    tracing::warn!(attempt, max_retries, "retryable failure; retrying after delay");
+                    tokio::time::sleep(Duration::from_secs(retry_delay_seconds.max(0) as u64)).await;
+                    continue;
+                }
+                break Err(e);
+            }
+        }
+    };
+
+    let (status, verified, outcome_detail) = match &result {
+        Ok(r) => (outcome_status(r.outcome), r.outcome == RunOutcome::Succeeded, r.message.clone()),
+        Err(e) => ("failed", false, e.to_string()),
+    };
+    // AC-3: every attempt stays visible in this one run's history entry,
+    // not just the final one's message, whenever there was more than one.
+    let detail = if attempt_log.len() > 1 { format!("{outcome_detail}\n\n{}", attempt_log.join("\n")) } else { outcome_detail };
+    finalize_run(&conn, run_id, status, verified, &detail)?;
+    tracing::info!(status, verified, attempts = attempt, "run finished");
 
     let view = get_run(&conn, run_id)?
         .ok_or_else(|| RunsError::Db("run row vanished immediately after finalizing".to_string()))?;
@@ -577,5 +662,111 @@ mod tests {
         assert!(result.detail.contains("not on the allowlist"));
         assert!(driver.calls.is_empty(), "a dry run blocked by the allowlist must never touch the driver");
         assert_eq!(run_count(&conn), 0);
+    }
+
+    /// Fails `navigate` exactly `remaining_failures` times, then
+    /// delegates for good -- simulates a transient browser/network
+    /// hiccup clearing up on a later attempt (T25, AC-1).
+    struct FailsNTimesOnNavigate<D> {
+        inner: D,
+        remaining_failures: i32,
+    }
+
+    #[async_trait]
+    impl<D: AutomationDriver> AutomationDriver for FailsNTimesOnNavigate<D> {
+        async fn navigate(&mut self, url: &str) -> Result<(), AutomationError> {
+            if self.remaining_failures > 0 {
+                self.remaining_failures -= 1;
+                return Err(AutomationError::PickerTimedOut);
+            }
+            self.inner.navigate(url).await
+        }
+        async fn fill(&mut self, selector: &str, value: &str) -> Result<(), AutomationError> {
+            self.inner.fill(selector, value).await
+        }
+        async fn click(&mut self, selector: &str) -> Result<(), AutomationError> {
+            self.inner.click(selector).await
+        }
+        async fn read_text(&mut self, selector: &str) -> Result<String, AutomationError> {
+            self.inner.read_text(selector).await
+        }
+        async fn current_url(&mut self) -> Result<String, AutomationError> {
+            self.inner.current_url().await
+        }
+    }
+
+    fn site_id_of(conn: &Connection, account_id: i32) -> i32 {
+        accounts::get_account(conn, account_id).unwrap().unwrap().site_id
+    }
+
+    /// T25, AC-1/AC-3: a transient failure is retried up to the configured
+    /// limit, succeeds on a later attempt, and every attempt stays
+    /// visible in the one history row this writes.
+    #[tokio::test]
+    async fn a_retryable_failure_is_retried_up_to_the_configured_limit_then_succeeds() {
+        let conn = open_and_migrate(":memory:").unwrap();
+        let account_id = fully_configured_site(&conn);
+        retry_policy::set_retry_policy(&conn, site_id_of(&conn, account_id), 2, 0).unwrap();
+        let mut driver = FailsNTimesOnNavigate {
+            inner: RecordsStatusOnClick { inner: FakeDriver::default(), clicked: false },
+            remaining_failures: 2,
+        };
+
+        let (conn, run) =
+            run_workflow_with_retry(conn, &mut driver, account_id, "scheduled", Duration::from_secs(1), |_phase| {})
+                .await
+                .unwrap();
+
+        assert_eq!(run.status, "succeeded");
+        let detail = run.detail.clone().unwrap();
+        assert!(detail.contains("attempt 1"), "detail should show the failed attempts too: {detail}");
+        assert!(detail.contains("attempt 3"), "detail should show the final, succeeding attempt: {detail}");
+        assert_eq!(run_count(&conn), 1, "retries must stay one history row, not several (AC-3)");
+    }
+
+    /// T25, AC-1: retries stop once the configured limit is reached, and
+    /// the run is recorded as failed.
+    #[tokio::test]
+    async fn retries_are_capped_at_the_configured_limit_then_fails() {
+        let conn = open_and_migrate(":memory:").unwrap();
+        let account_id = fully_configured_site(&conn);
+        retry_policy::set_retry_policy(&conn, site_id_of(&conn, account_id), 1, 0).unwrap();
+        let mut driver = FailsNTimesOnNavigate {
+            inner: RecordsStatusOnClick { inner: FakeDriver::default(), clicked: false },
+            remaining_failures: 5,
+        };
+
+        let (conn, run) =
+            run_workflow_with_retry(conn, &mut driver, account_id, "scheduled", Duration::from_secs(1), |_phase| {})
+                .await
+                .unwrap();
+
+        assert_eq!(run.status, "failed");
+        let detail = run.detail.clone().unwrap();
+        assert!(detail.contains("attempt 1") && detail.contains("attempt 2"), "{detail}");
+        assert!(!detail.contains("attempt 3"), "should have stopped at 1 + max_retries(1) = 2 attempts: {detail}");
+        assert_eq!(run_count(&conn), 1);
+    }
+
+    /// T25, AC-2: a non-retryable failure (not allowlisted) is never
+    /// retried, no matter how generous the configured policy is.
+    #[tokio::test]
+    async fn a_non_retryable_failure_is_never_retried_even_with_a_policy_configured() {
+        let conn = open_and_migrate(":memory:").unwrap();
+        let site = crate::sites::insert_site(&conn, "Contoh", "https://example.com").unwrap();
+        let account = accounts::create_account(&conn, site.id, "Utama", "alice", "hunter2-correct").unwrap();
+        retry_policy::set_retry_policy(&conn, site.id, 5, 0).unwrap();
+        let mut driver = FakeDriver::default();
+
+        let (conn, run) =
+            run_workflow_with_retry(conn, &mut driver, account.id, "scheduled", Duration::from_secs(1), |_phase| {})
+                .await
+                .unwrap();
+
+        assert_eq!(run.status, "failed");
+        assert!(driver.calls.is_empty(), "a non-allowlisted site must never reach the driver, retry or not");
+        let detail = run.detail.clone().unwrap();
+        assert!(!detail.contains("attempt"), "a single, non-retried attempt should read like a normal failure: {detail}");
+        assert_eq!(run_count(&conn), 1);
     }
 }

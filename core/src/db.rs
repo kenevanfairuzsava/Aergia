@@ -16,6 +16,7 @@ fn migrations() -> Migrations<'static> {
         M::up(include_str!("../migrations/0003_checkin_steps.sql")),
         M::up(include_str!("../migrations/0004_compliance_flags.sql")),
         M::up(include_str!("../migrations/0005_app_state.sql")),
+        M::up(include_str!("../migrations/0006_retry_policies.sql")),
     ])
 }
 
@@ -96,6 +97,7 @@ mod tests {
         "login_configs",
         "compliance_flags",
         "app_state",
+        "retry_policies",
     ];
 
     fn table_names(conn: &Connection) -> Vec<String> {
