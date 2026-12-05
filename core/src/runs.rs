@@ -112,10 +112,17 @@ pub fn get_run(conn: &Connection, run_id: i32) -> Result<Option<RunView>, RunsEr
 }
 
 /// Every run recorded for `account_id`, most recent first.
+///
+/// Orders by `r.id DESC` as well as `started_at` (T36): `started_at`'s
+/// millisecond resolution means two runs started within the same
+/// millisecond would otherwise tie, leaving their relative order
+/// undefined -- `id` (autoincrement) always reflects insertion order, so
+/// it breaks the tie deterministically. Matches `list_run_history_page`'s
+/// existing `ORDER BY`.
 pub fn list_run_history(conn: &Connection, account_id: i32) -> Result<Vec<RunView>, RunsError> {
     let mut stmt = conn.prepare(&format!(
         "SELECT {RUN_VIEW_COLUMNS} FROM runs r JOIN accounts a ON a.id = r.account_id
-         WHERE r.account_id = ?1 ORDER BY r.started_at DESC"
+         WHERE r.account_id = ?1 ORDER BY r.started_at DESC, r.id DESC"
     ))?;
     let rows = stmt.query_map(params![account_id], row_to_run_view)?;
     rows.collect::<Result<Vec<_>, _>>().map_err(RunsError::from)
