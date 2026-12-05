@@ -672,6 +672,20 @@ mod tests {
 
         let run = {
             let _guard = tracing::subscriber::set_default(subscriber);
+            // T37: `cargo test`'s harness runs many tests concurrently in one
+            // process, and tracing's per-callsite Interest cache is global --
+            // computed from every currently-live Dispatch across every
+            // thread, not just this one. If some callsite in driver.rs/
+            // runs.rs first self-registers (the first time it's ever hit in
+            // the process) while no interested subscriber happens to be
+            // alive anywhere, it's cached `Interest::never()` for the rest
+            // of the process, and this thread-local subscriber above would
+            // then never be asked about it again -- explaining why only the
+            // run's tail events (whichever callsites hadn't been poisoned
+            // yet) showed up intermittently. Rebuilding now, with this
+            // subscriber active, re-evaluates every callsite's Interest
+            // against the live dispatcher set, which includes it.
+            tracing::callsite::rebuild_interest_cache();
             let (_conn, run) =
                 run_workflow(conn, &mut driver, account_id, "manual", Duration::from_secs(1), |_phase| {})
                     .await
