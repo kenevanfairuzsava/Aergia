@@ -1,9 +1,11 @@
 <script lang="ts">
+  import { onDestroy } from "svelte";
   import { invoke } from "@tauri-apps/api/core";
   import { save } from "@tauri-apps/plugin-dialog";
   import type { SiteSummary } from "$lib/bindings/SiteSummary";
   import type { RunView } from "$lib/bindings/RunView";
   import type { AccountSummary } from "$lib/bindings/AccountSummary";
+  import type { ReplayStepView } from "$lib/bindings/ReplayStepView";
 
   // Every `runs.status` value the schema allows (core/migrations/0001_init.sql),
   // paired with a clear label (T27, AC-1) -- not every status every run
@@ -49,6 +51,72 @@
   let exporting = $state(false);
   let exportError = $state("");
   let exportedPath = $state("");
+
+  // T32: the Step-by-Step Action Replay panel -- at most one run's
+  // replay is open at a time, reusing the same steps/visibleCount state
+  // rather than one per row.
+  const REPLAY_REVEAL_INTERVAL_MS = 400;
+  let openReplayRunId = $state<number | null>(null);
+  let replaySteps = $state<ReplayStepView[]>([]);
+  let replayVisibleCount = $state(0);
+  let replayLoading = $state(false);
+  let replayError = $state("");
+  let replayTimer: ReturnType<typeof setInterval> | null = null;
+
+  function stopReplayTimer() {
+    if (replayTimer !== null) {
+      clearInterval(replayTimer);
+      replayTimer = null;
+    }
+  }
+
+  function closeReplay() {
+    stopReplayTimer();
+    openReplayRunId = null;
+    replaySteps = [];
+    replayVisibleCount = 0;
+    replayError = "";
+  }
+
+  // AC-1: opens a step-by-step replay view for a past run. AC-3: this
+  // only ever reads steps T28 already logged -- nothing here can
+  // re-execute anything against the live website.
+  async function openReplay(run: RunView) {
+    if (openReplayRunId === run.id) {
+      closeReplay();
+      return;
+    }
+    stopReplayTimer();
+    openReplayRunId = run.id;
+    replaySteps = [];
+    replayVisibleCount = 0;
+    replayError = "";
+    replayLoading = true;
+    try {
+      const steps = await invoke<ReplayStepView[]>("get_run_steps", { runId: run.id });
+      replaySteps = steps;
+      // AC-2: steps reveal one at a time, slowly and visibly, instead of
+      // dumping the whole sequence at once.
+      replayTimer = setInterval(() => {
+        if (replayVisibleCount >= replaySteps.length) {
+          stopReplayTimer();
+          return;
+        }
+        replayVisibleCount += 1;
+      }, REPLAY_REVEAL_INTERVAL_MS);
+    } catch (err) {
+      replayError = String(err);
+    } finally {
+      replayLoading = false;
+    }
+  }
+
+  function showAllSteps() {
+    stopReplayTimer();
+    replayVisibleCount = replaySteps.length;
+  }
+
+  onDestroy(stopReplayTimer);
 
   function siteName(siteId: number): string {
     return sites.find((s) => s.id === siteId)?.name ?? `#${siteId}`;
@@ -194,6 +262,39 @@
       </div>
       {#if run.detail}
         <p class="run-detail">{run.detail}</p>
+      {/if}
+      <button class="replay-toggle" onclick={() => openReplay(run)}>
+        {openReplayRunId === run.id ? "Close replay" : "Replay"}
+      </button>
+      {#if openReplayRunId === run.id}
+        <div class="replay">
+          <p class="replay-note">
+            Read-only replay of this run's recorded steps -- nothing here re-runs anything against the live website.
+          </p>
+          {#if replayLoading}
+            <p>Loading steps…</p>
+          {:else if replayError}
+            <p class="error">{replayError}</p>
+          {:else if replaySteps.length === 0}
+            <p class="empty">No recorded steps found for this run (its log may have rotated out).</p>
+          {:else}
+            <ol class="replay-steps">
+              {#each replaySteps.slice(0, replayVisibleCount) as step (step.seq)}
+                <li class="replay-step" class:problem={step.is_problem}>
+                  <span class="replay-time">{step.timestamp}</span>
+                  <span class="replay-level">{step.level}</span>
+                  <span class="replay-text">{step.text}</span>
+                </li>
+              {/each}
+            </ol>
+            {#if replayVisibleCount < replaySteps.length}
+              <div class="replay-progress">
+                <span>Playing… ({replayVisibleCount}/{replaySteps.length})</span>
+                <button onclick={showAllSteps}>Show all</button>
+              </div>
+            {/if}
+          {/if}
+        </div>
       {/if}
     </li>
   {/each}
@@ -341,5 +442,79 @@
   button:disabled {
     cursor: default;
     opacity: 0.6;
+  }
+
+  .replay-toggle {
+    font-size: 0.85em;
+    padding: var(--space-1) var(--space-2);
+    margin-top: var(--space-2);
+  }
+
+  .replay {
+    margin-top: var(--space-2);
+    padding: var(--space-2) var(--space-3);
+    border: 1px solid var(--color-border);
+    border-radius: var(--radius-sm);
+    background-color: var(--color-bg);
+  }
+
+  .replay-note {
+    margin: 0 0 var(--space-2);
+    font-size: 0.85em;
+    color: var(--color-text-muted);
+  }
+
+  .replay-steps {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-1);
+    font-size: 0.85em;
+    font-family: monospace;
+  }
+
+  .replay-step {
+    display: flex;
+    align-items: baseline;
+    gap: var(--space-2);
+    padding: var(--space-1) var(--space-2);
+    border-radius: var(--radius-sm);
+  }
+
+  .replay-step.problem {
+    background-color: color-mix(in srgb, var(--color-danger) 15%, transparent);
+    color: var(--color-danger);
+  }
+
+  .replay-time {
+    color: var(--color-text-muted);
+    flex-shrink: 0;
+  }
+
+  .replay-level {
+    font-weight: 600;
+    flex-shrink: 0;
+    width: 4em;
+  }
+
+  .replay-text {
+    white-space: pre-wrap;
+  }
+
+  .replay-progress {
+    display: flex;
+    align-items: center;
+    gap: var(--space-3);
+    margin-top: var(--space-2);
+    font-size: 0.85em;
+    color: var(--color-text-muted);
+  }
+
+  .replay-progress button {
+    margin-top: 0;
+    padding: var(--space-1) var(--space-2);
+    font-size: 0.85em;
   }
 </style>

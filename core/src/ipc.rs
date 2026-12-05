@@ -113,6 +113,32 @@ pub struct RunView {
     pub finished_at: Option<String>,
 }
 
+/// T32: one line of a run's audit trail (T28), read back out of the log
+/// file for the Step-by-Step Action Replay view -- see `core::replay`.
+/// Never backed by its own table: parsed fresh from the log each time,
+/// so it only ever reflects what was actually written.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "../../src/lib/bindings/")]
+pub struct ReplayStepView {
+    /// This step's position in the run, starting at 0 -- display order,
+    /// not a log line number (rotated files are concatenated first).
+    pub seq: i32,
+    /// The log line's own timestamp (RFC 3339, as `core::logging` writes it).
+    pub timestamp: String,
+    /// The tracing level that recorded it: `"INFO"`, `"DEBUG"`, or `"WARN"`.
+    pub level: String,
+    /// AC-4: true for a `WARN`-level step (a human-verification pause/
+    /// timeout, or a check-in the page never confirmed) -- T28 already
+    /// chose `warn` for exactly the moments worth flagging here, so this
+    /// needs no separate classification of its own.
+    pub is_problem: bool,
+    /// The step's message, with whatever fields T28 logged inline (e.g.
+    /// `"filling login username selector=#username"`) -- shown verbatim
+    /// rather than split apart, since it's already the human-readable
+    /// line a developer would read straight from the log file.
+    pub text: String,
+}
+
 /// T22: the outcome of a "test this setup" dry run -- the same
 /// `status`/`verified`/`detail` shape [`RunView`] carries, but never
 /// backed by a `runs` row (AC-2: a dry run is never written into
@@ -292,6 +318,14 @@ pub fn validate_site_id(site_id: i32) -> Result<(), String> {
 pub fn validate_account_id(account_id: i32) -> Result<(), String> {
     if account_id <= 0 {
         return Err("account_id must be a positive id".into());
+    }
+    Ok(())
+}
+
+/// T32: `run_id` is a `runs.id`, so the same positive-id rule applies.
+pub fn validate_run_id(run_id: i32) -> Result<(), String> {
+    if run_id <= 0 {
+        return Err("run_id must be a positive id".into());
     }
     Ok(())
 }

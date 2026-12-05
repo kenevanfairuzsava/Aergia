@@ -8,12 +8,12 @@
 use aergia_core::automation::ChromiumoxideDriver;
 use aergia_core::ipc::{
     validate_add_site, validate_account_id, validate_configure_login_workflow, validate_create_account,
-    validate_create_schedule, validate_save_checkin_steps, validate_set_allowlist_entry,
+    validate_create_schedule, validate_run_id, validate_save_checkin_steps, validate_set_allowlist_entry,
     validate_set_compliance_flag, validate_set_retry_policy, AccountSummary, AddSiteInput, AllowlistEntryView,
     CheckinStep, ComplianceFlagView, ComplianceReminderEvent, ConfigureLoginWorkflowInput, CreateAccountInput,
-    CreateScheduleInput, DryRunResult, LoginConfigView, LoginReadinessView, RetryPolicyView, RunProgressEvent,
-    RunView, SaveCheckinStepsInput, ScheduleMissedEvent, ScheduleView, SelectorView, SetAllowlistEntryInput,
-    SetComplianceFlagInput, SetRetryPolicyInput, SiteSummary,
+    CreateScheduleInput, DryRunResult, LoginConfigView, LoginReadinessView, ReplayStepView, RetryPolicyView,
+    RunProgressEvent, RunView, SaveCheckinStepsInput, ScheduleMissedEvent, ScheduleView, SelectorView,
+    SetAllowlistEntryInput, SetComplianceFlagInput, SetRetryPolicyInput, SiteSummary,
 };
 use tauri::Emitter;
 
@@ -449,6 +449,18 @@ pub fn export_attendance_report(
     let site_names = sites.into_iter().map(|s| (s.id, s.name)).collect();
     let csv = aergia_core::export::build_attendance_csv(&rows, &site_names);
     std::fs::write(&path, csv).map_err(|e| e.to_string())
+}
+
+/// Step-by-Step Action Replay (T32): reads this run's recorded steps
+/// back out of the audit log T28 already writes (AC-2), in order --
+/// never anything that touches the live website again (AC-3: this reads
+/// already-written log text and nothing else).
+#[tauri::command]
+#[tracing::instrument]
+pub fn get_run_steps(run_id: i32) -> Result<Vec<ReplayStepView>, String> {
+    validate_run_id(run_id)?;
+    let log_dir = aergia_core::logging::log_directory().map_err(|e| e.to_string())?;
+    aergia_core::replay::read_run_steps(&log_dir, run_id).map_err(|e| e.to_string())
 }
 
 /// One scheduler tick (T19): checks every enabled schedule and either

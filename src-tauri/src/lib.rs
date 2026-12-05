@@ -68,6 +68,7 @@ pub fn run() {
             commands::list_run_history,
             commands::list_run_history_page,
             commands::export_attendance_report,
+            commands::get_run_steps,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
