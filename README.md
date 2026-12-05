@@ -55,3 +55,9 @@ cargo tauri build
 
 Produces a Windows MSI/NSIS installer via the Tauri bundler. No Electron, bundled Chromium, or
 Node.js runtime is included in the packaged app.
+
+## Setup and safety
+
+See [docs/setup-and-safety.md](docs/setup-and-safety.md) for the full walkthrough (adding a
+site, confirming selectors, allowlist and compliance flags, scheduling, history/export) and the
+safety guardrails Aergia enforces (what it will and will not automate).
